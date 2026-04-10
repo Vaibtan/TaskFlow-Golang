@@ -1,0 +1,146 @@
+@import url('https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Sora:wght@500;600;700&display=swap');
+@import 'tailwindcss';
+
+:root {
+  --bg: #f6f2e9;
+  --surface: rgba(255, 251, 245, 0.9);
+  --panel: rgba(255, 245, 230, 0.72);
+  --border: rgba(122, 92, 54, 0.16);
+  --text: #5f5448;
+  --text-strong: #1d1a15;
+  --text-muted: #7a6e5f;
+  --accent: #d96b1d;
+  --accent-soft: rgba(217, 107, 29, 0.16);
+}
+
+:root[data-theme='dark'] {
+  --bg: #131212;
+  --surface: rgba(26, 25, 24, 0.94);
+  --panel: rgba(35, 33, 31, 0.92);
+  --border: rgba(255, 255, 255, 0.1);
+  --text: #d4c9bb;
+  --text-strong: #fff7eb;
+  --text-muted: #a89d91;
+  --accent: #f59e0b;
+  --accent-soft: rgba(245, 158, 11, 0.15);
+}
+
+html {
+  background: var(--bg);
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  background:
+    radial-gradient(circle at top left, rgba(14, 165, 233, 0.08), transparent 28%),
+    radial-gradient(circle at bottom right, rgba(217, 107, 29, 0.12), transparent 30%),
+    var(--bg);
+  color: var(--text);
+  font-family: 'Instrument Sans', 'Segoe UI', sans-serif;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+
+#root {
+  min-height: 100vh;
+}
+
+.font-display {
+  font-family: 'Sora', 'Instrument Sans', sans-serif;
+}
+
+.input {
+  width: 100%;
+  min-height: 3rem;
+  border-radius: 1rem;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.58);
+  padding: 0.85rem 1rem;
+  color: var(--text-strong);
+  outline: none;
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease,
+    background 140ms ease;
+}
+
+:root[data-theme='dark'] .input {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(217, 107, 29, 0.16);
+}
+
+.button-primary,
+.button-secondary {
+  display: inline-flex;
+  min-height: 2.75rem;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  padding: 0.75rem 1.2rem;
+  font-size: 0.95rem;
+  font-weight: 600;
+  transition:
+    transform 140ms ease,
+    border-color 140ms ease,
+    background 140ms ease,
+    color 140ms ease;
+}
+
+.button-primary {
+  background: linear-gradient(135deg, #d96b1d, #f59e0b);
+  color: white;
+}
+
+.button-primary:hover {
+  transform: translateY(-1px);
+}
+
+.button-primary:disabled,
+.button-secondary:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+  transform: none;
+}
+
+.button-secondary {
+  border-color: var(--border);
+  background: transparent;
+  color: var(--text-strong);
+}
+
+.button-secondary:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.priority-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  padding: 0.4rem 0.75rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-transform: capitalize;
+  color: var(--text-strong);
+}

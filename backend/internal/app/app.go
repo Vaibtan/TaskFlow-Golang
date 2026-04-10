@@ -1,0 +1,103 @@
+package app
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	chiMiddleware "github.com/go-chi/chi/v5/middleware"
+
+	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/auth"
+	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/config"
+	platformdb "github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/db"
+	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/httpx"
+	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/projects"
+	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/tasks"
+	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/users"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type App struct {
+	router *chi.Mux
+	db     *pgxpool.Pool
+}
+
+func New(cfg config.Config, log *slog.Logger) (*App, error) {
+	if err := platformdb.RunMigrations(cfg.DatabaseURL); err != nil {
+		return nil, err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	dbPool, err := platformdb.Connect(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := platformdb.Seed(ctx, dbPool, platformdb.SeedConfig{
+		Name:     cfg.SeedUserName,
+		Email:    cfg.SeedUserEmail,
+		Password: cfg.SeedUserPassword,
+	}); err != nil {
+		return nil, err
+	}
+
+	authService := auth.NewService(dbPool, cfg.JWTSecret, time.Duration(cfg.JWTTTLHours)*time.Hour)
+	projectService := projects.NewService(dbPool)
+	taskService := tasks.NewService(dbPool)
+	userService := users.NewService(dbPool)
+
+	router := chi.NewRouter()
+	router.Use(chiMiddleware.RequestID)
+	router.Use(chiMiddleware.RealIP)
+	router.Use(chiMiddleware.Recoverer)
+	router.Use(loggingMiddleware(log))
+
+	router.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	router.Get("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+	})
+
+	router.Route("/auth", authService.MountRoutes)
+
+	router.Group(func(private chi.Router) {
+		private.Use(authService.Middleware)
+		private.Route("/projects", func(projectRouter chi.Router) {
+			projectService.MountRoutes(projectRouter)
+			taskService.MountProjectRoutes(projectRouter)
+		})
+		private.Route("/tasks", taskService.MountTaskRoutes)
+		private.Route("/users", userService.MountRoutes)
+	})
+
+	return &App{router: router, db: dbPool}, nil
+}
+
+func (a *App) Router() http.Handler {
+	return a.router
+}
+
+func (a *App) Close() {
+	if a.db != nil {
+		a.db.Close()
+	}
+}
+
+func loggingMiddleware(log *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			startedAt := time.Now()
+			next.ServeHTTP(w, r)
+			log.Info("request completed",
+				slog.String("method", r.Method),
+				slog.String("path", r.URL.Path),
+				slog.Duration("duration", time.Since(startedAt)),
+			)
+		})
+	}
+}
