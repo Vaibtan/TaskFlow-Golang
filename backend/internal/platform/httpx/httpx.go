@@ -3,7 +3,11 @@ package httpx
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+
+	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/logger"
+	"log/slog"
 )
 
 type Error struct {
@@ -42,18 +46,32 @@ func WriteJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-func WriteError(w http.ResponseWriter, err error) {
+func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 	var apiErr *Error
 	if errors.As(err, &apiErr) {
 		WriteJSON(w, apiErr.Status, apiErr)
 		return
 	}
 
+	logger.FromContext(r.Context()).Error(
+		"internal request error",
+		slog.Any("error", err),
+	)
 	WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
 }
 
 func DecodeJSON(r *http.Request, target any) error {
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
-	return decoder.Decode(target)
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	if err := decoder.Decode(&struct{}{}); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+
+	return errors.New("body must contain a single JSON value")
 }

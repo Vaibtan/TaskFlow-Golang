@@ -25,24 +25,36 @@ export function AuthPage({ mode }: AuthPageProps) {
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
   const [formValues, setFormValues] = useState({ name: '', email: '', password: '' })
   const [isSubmitting, setIsSubmitting] = useState(false)
-
-  const schema = mode === 'login' ? loginSchema : registerSchema
+  const isLogin = mode === 'login'
 
   async function onSubmit(values: { name: string; email: string; password: string }) {
     setServerError(null)
     setFieldErrors({})
     setIsSubmitting(true)
 
-    const result = schema.safeParse(isLogin ? { email: values.email, password: values.password } : values)
-    if (!result.success) {
-      const nextErrors = result.error.flatten().fieldErrors
-      setFieldErrors({
-        name: nextErrors.name?.[0] ?? '',
-        email: nextErrors.email?.[0] ?? '',
-        password: nextErrors.password?.[0] ?? '',
-      })
-      setIsSubmitting(false)
-      return
+    if (isLogin) {
+      const result = loginSchema.safeParse({ email: values.email, password: values.password })
+      if (!result.success) {
+        const nextErrors = result.error.flatten().fieldErrors
+        setFieldErrors({
+          email: nextErrors.email?.[0] ?? '',
+          password: nextErrors.password?.[0] ?? '',
+        })
+        setIsSubmitting(false)
+        return
+      }
+    } else {
+      const result = registerSchema.safeParse(values)
+      if (!result.success) {
+        const nextErrors = result.error.flatten().fieldErrors
+        setFieldErrors({
+          name: nextErrors.name?.[0] ?? '',
+          email: nextErrors.email?.[0] ?? '',
+          password: nextErrors.password?.[0] ?? '',
+        })
+        setIsSubmitting(false)
+        return
+      }
     }
 
     try {
@@ -67,9 +79,6 @@ export function AuthPage({ mode }: AuthPageProps) {
 
     setIsSubmitting(false)
   }
-
-  const isLogin = mode === 'login'
-
   return (
     <div className="relative min-h-screen overflow-hidden bg-[var(--bg)] px-4 py-10 text-[var(--text)]">
       <div className="absolute inset-0 bg-[radial-gradient(circle_at_top_left,_rgba(245,158,11,0.16),_transparent_35%),radial-gradient(circle_at_bottom_right,_rgba(14,165,233,0.18),_transparent_32%)]" />

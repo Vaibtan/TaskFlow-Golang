@@ -25,7 +25,7 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 	identity, _ := auth.IdentityFromContext(r.Context())
 	projectID, err := uuid.Parse(chi.URLParam(r, "projectID"))
 	if err != nil {
-		httpx.WriteError(w, httpx.NotFoundError())
+		httpx.WriteError(w, r, httpx.NotFoundError())
 		return
 	}
 
@@ -37,7 +37,7 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 
 	tasks, total, err := s.List(r.Context(), identity, projectID, filters, page, limit)
 	if err != nil {
-		httpx.WriteError(w, err)
+		httpx.WriteError(w, r, err)
 		return
 	}
 
@@ -51,19 +51,19 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 	identity, _ := auth.IdentityFromContext(r.Context())
 	projectID, err := uuid.Parse(chi.URLParam(r, "projectID"))
 	if err != nil {
-		httpx.WriteError(w, httpx.NotFoundError())
+		httpx.WriteError(w, r, httpx.NotFoundError())
 		return
 	}
 
 	var req CreateRequest
 	if err := httpx.DecodeJSON(r, &req); err != nil {
-		httpx.WriteError(w, httpx.ValidationError(map[string]string{"body": "is invalid"}))
+		httpx.WriteError(w, r, httpx.ValidationError(map[string]string{"body": "is invalid"}))
 		return
 	}
 
 	task, err := s.Create(r.Context(), identity, projectID, req)
 	if err != nil {
-		httpx.WriteError(w, err)
+		httpx.WriteError(w, r, err)
 		return
 	}
 
@@ -74,19 +74,19 @@ func (s *Service) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	identity, _ := auth.IdentityFromContext(r.Context())
 	taskID, err := uuid.Parse(chi.URLParam(r, "taskID"))
 	if err != nil {
-		httpx.WriteError(w, httpx.NotFoundError())
+		httpx.WriteError(w, r, httpx.NotFoundError())
 		return
 	}
 
 	var req UpdateRequest
 	if err := httpx.DecodeJSON(r, &req); err != nil {
-		httpx.WriteError(w, httpx.ValidationError(map[string]string{"body": "is invalid"}))
+		httpx.WriteError(w, r, httpx.ValidationError(map[string]string{"body": "is invalid"}))
 		return
 	}
 
 	task, err := s.Update(r.Context(), identity, taskID, req)
 	if err != nil {
-		httpx.WriteError(w, err)
+		httpx.WriteError(w, r, err)
 		return
 	}
 
@@ -97,12 +97,12 @@ func (s *Service) handleDelete(w http.ResponseWriter, r *http.Request) {
 	identity, _ := auth.IdentityFromContext(r.Context())
 	taskID, err := uuid.Parse(chi.URLParam(r, "taskID"))
 	if err != nil {
-		httpx.WriteError(w, httpx.NotFoundError())
+		httpx.WriteError(w, r, httpx.NotFoundError())
 		return
 	}
 
 	if err := s.Delete(r.Context(), identity, taskID); err != nil {
-		httpx.WriteError(w, err)
+		httpx.WriteError(w, r, err)
 		return
 	}
 

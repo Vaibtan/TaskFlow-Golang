@@ -1,4 +1,4 @@
-# PRD: TaskFlow Senior-Quality Full-Stack System
+# PRD: TaskFlow Full-Stack System
 
 ## Summary
 

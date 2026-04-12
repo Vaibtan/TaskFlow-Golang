@@ -1,3 +1,6 @@
+//go:build integration
+// +build integration
+
 package app_test
 
 import (
@@ -71,11 +74,124 @@ func TestAssigneeCanUpdateStatusButNotPriority(t *testing.T) {
 	}
 }
 
+func TestNewRequiresJWTSecret(t *testing.T) {
+	cfg := config.Load()
+	cfg.JWTSecret = ""
+
+	application, err := app.New(cfg, logger.New("test"))
+	if err == nil {
+		if application != nil {
+			application.Close()
+		}
+		t.Fatal("expected app initialization to fail without a JWT secret")
+	}
+}
+
+func TestCreateTaskRejectsUnknownAssignee(t *testing.T) {
+	server := newTestServer(t)
+
+	ownerToken := loginSeedUser(t, server)
+	projectID := createProject(t, server, ownerToken, "Validation Project")
+
+	recorder := doJSONRequest(t, server, http.MethodPost, "/projects/"+projectID+"/tasks", ownerToken, map[string]string{
+		"title":       "Task with unknown assignee",
+		"description": "Should fail validation",
+		"priority":    "medium",
+		"assignee_id": "11111111-1111-1111-1111-111111111111",
+	})
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown assignee, got %d: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestUpdateTaskRejectsUnknownAssignee(t *testing.T) {
+	server := newTestServer(t)
+
+	ownerToken := loginSeedUser(t, server)
+	projectID := createProject(t, server, ownerToken, "Validation Project")
+	taskID := createTask(t, server, ownerToken, projectID, "Task for reassignment", "test@example.com")
+
+	recorder := doJSONRequest(t, server, http.MethodPatch, "/tasks/"+taskID, ownerToken, map[string]string{
+		"assignee_id": "11111111-1111-1111-1111-111111111111",
+	})
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown assignee, got %d: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestSeedRestoresProjectAndTasks(t *testing.T) {
+	cfg := config.Load()
+	cfg.DatabaseURL = getenv("TASKFLOW_TEST_DATABASE_URL", "postgres://taskflow:taskflow@127.0.0.1:5432/taskflow?sslmode=disable")
+
+	resetDatabase(t, cfg.DatabaseURL)
+
+	pool, err := pgxpool.New(context.Background(), cfg.DatabaseURL)
+	if err != nil {
+		t.Fatalf("connect db: %v", err)
+	}
+	defer pool.Close()
+
+	seedCfg := platformdb.SeedConfig{
+		Name:     "TaskFlow Demo",
+		Email:    "test@example.com",
+		Password: "password123",
+	}
+	if err := platformdb.Seed(context.Background(), pool, seedCfg); err != nil {
+		t.Fatalf("seed initial data: %v", err)
+	}
+
+	if _, err := pool.Exec(context.Background(), `
+		delete from tasks where project_id in (
+			select id from projects where owner_id = (select id from users where email = $1)
+		)
+	`, seedCfg.Email); err != nil {
+		t.Fatalf("delete seeded tasks: %v", err)
+	}
+	if _, err := pool.Exec(context.Background(), `
+		delete from projects where owner_id = (select id from users where email = $1)
+	`, seedCfg.Email); err != nil {
+		t.Fatalf("delete seeded projects: %v", err)
+	}
+
+	if err := platformdb.Seed(context.Background(), pool, seedCfg); err != nil {
+		t.Fatalf("seed restored data: %v", err)
+	}
+
+	var (
+		userCount    int
+		projectCount int
+		taskCount    int
+	)
+	if err := pool.QueryRow(context.Background(), `select count(*) from users where email = $1`, seedCfg.Email).Scan(&userCount); err != nil {
+		t.Fatalf("count seed users: %v", err)
+	}
+	if err := pool.QueryRow(context.Background(), `
+		select count(*) from projects where owner_id = (select id from users where email = $1)
+	`, seedCfg.Email).Scan(&projectCount); err != nil {
+		t.Fatalf("count seed projects: %v", err)
+	}
+	if err := pool.QueryRow(context.Background(), `
+		select count(*) from tasks where created_by = (select id from users where email = $1)
+	`, seedCfg.Email).Scan(&taskCount); err != nil {
+		t.Fatalf("count seed tasks: %v", err)
+	}
+
+	if userCount != 1 {
+		t.Fatalf("expected 1 seed user, got %d", userCount)
+	}
+	if projectCount != 1 {
+		t.Fatalf("expected 1 seed project, got %d", projectCount)
+	}
+	if taskCount != 3 {
+		t.Fatalf("expected 3 seed tasks, got %d", taskCount)
+	}
+}
+
 func newTestServer(t *testing.T) *httptest.Server {
 	t.Helper()
 
 	cfg := config.Load()
-	cfg.DatabaseURL = getenv("TASKFLOW_TEST_DATABASE_URL", "postgres://taskflow:taskflow@localhost:5432/taskflow?sslmode=disable")
+	cfg.DatabaseURL = getenv("TASKFLOW_TEST_DATABASE_URL", "postgres://taskflow:taskflow@127.0.0.1:5432/taskflow?sslmode=disable")
 	cfg.JWTSecret = "test-secret"
 	cfg.SeedUserEmail = "test@example.com"
 	cfg.SeedUserPassword = "password123"
@@ -97,7 +213,7 @@ func newTestServer(t *testing.T) *httptest.Server {
 func resetDatabase(t *testing.T, databaseURL string) {
 	t.Helper()
 
-	if err := platformdb.RunMigrations(databaseURL); err != nil {
+	if err := platformdb.RunMigrations(context.Background(), databaseURL); err != nil {
 		t.Fatalf("run migrations: %v", err)
 	}
 

@@ -15,9 +15,15 @@ func Connect(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	}
 
 	cfg.MaxConns = 10
+	cfg.MaxConnLifetime = 30 * time.Minute
+	cfg.MaxConnIdleTime = 5 * time.Minute
 
 	var pool *pgxpool.Pool
 	for attempt := 0; attempt < 20; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("connect database: %w", err)
+		}
+
 		pool, err = pgxpool.NewWithConfig(ctx, cfg)
 		if err == nil {
 			pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -33,8 +39,22 @@ func Connect(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 			pool.Close()
 		}
 
-		time.Sleep(2 * time.Second)
+		if err := waitForRetry(ctx, 2*time.Second); err != nil {
+			return nil, fmt.Errorf("connect database: %w", err)
+		}
 	}
 
 	return nil, fmt.Errorf("connect database: %w", err)
+}
+
+func waitForRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

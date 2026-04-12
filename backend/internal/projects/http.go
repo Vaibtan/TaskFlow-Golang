@@ -26,7 +26,7 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 
 	projects, total, err := s.List(r.Context(), identity, page, limit)
 	if err != nil {
-		httpx.WriteError(w, err)
+		httpx.WriteError(w, r, err)
 		return
 	}
 
@@ -40,13 +40,13 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 	identity, _ := auth.IdentityFromContext(r.Context())
 	var req UpsertRequest
 	if err := httpx.DecodeJSON(r, &req); err != nil {
-		httpx.WriteError(w, httpx.ValidationError(map[string]string{"body": "is invalid"}))
+		httpx.WriteError(w, r, httpx.ValidationError(map[string]string{"body": "is invalid"}))
 		return
 	}
 
 	project, err := s.Create(r.Context(), identity, req)
 	if err != nil {
-		httpx.WriteError(w, err)
+		httpx.WriteError(w, r, err)
 		return
 	}
 
@@ -57,13 +57,13 @@ func (s *Service) handleDetail(w http.ResponseWriter, r *http.Request) {
 	identity, _ := auth.IdentityFromContext(r.Context())
 	projectID, err := uuid.Parse(chi.URLParam(r, "projectID"))
 	if err != nil {
-		httpx.WriteError(w, httpx.NotFoundError())
+		httpx.WriteError(w, r, httpx.NotFoundError())
 		return
 	}
 
 	project, err := s.Detail(r.Context(), identity, projectID)
 	if err != nil {
-		httpx.WriteError(w, err)
+		httpx.WriteError(w, r, err)
 		return
 	}
 
@@ -74,19 +74,19 @@ func (s *Service) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	identity, _ := auth.IdentityFromContext(r.Context())
 	projectID, err := uuid.Parse(chi.URLParam(r, "projectID"))
 	if err != nil {
-		httpx.WriteError(w, httpx.NotFoundError())
+		httpx.WriteError(w, r, httpx.NotFoundError())
 		return
 	}
 
 	var req UpsertRequest
 	if err := httpx.DecodeJSON(r, &req); err != nil {
-		httpx.WriteError(w, httpx.ValidationError(map[string]string{"body": "is invalid"}))
+		httpx.WriteError(w, r, httpx.ValidationError(map[string]string{"body": "is invalid"}))
 		return
 	}
 
 	project, err := s.Update(r.Context(), identity, projectID, req)
 	if err != nil {
-		httpx.WriteError(w, err)
+		httpx.WriteError(w, r, err)
 		return
 	}
 
@@ -97,12 +97,12 @@ func (s *Service) handleDelete(w http.ResponseWriter, r *http.Request) {
 	identity, _ := auth.IdentityFromContext(r.Context())
 	projectID, err := uuid.Parse(chi.URLParam(r, "projectID"))
 	if err != nil {
-		httpx.WriteError(w, httpx.NotFoundError())
+		httpx.WriteError(w, r, httpx.NotFoundError())
 		return
 	}
 
 	if err := s.Delete(r.Context(), identity, projectID); err != nil {
-		httpx.WriteError(w, err)
+		httpx.WriteError(w, r, err)
 		return
 	}
 
@@ -113,13 +113,13 @@ func (s *Service) handleStats(w http.ResponseWriter, r *http.Request) {
 	identity, _ := auth.IdentityFromContext(r.Context())
 	projectID, err := uuid.Parse(chi.URLParam(r, "projectID"))
 	if err != nil {
-		httpx.WriteError(w, httpx.NotFoundError())
+		httpx.WriteError(w, r, httpx.NotFoundError())
 		return
 	}
 
 	stats, err := s.Stats(r.Context(), identity, projectID)
 	if err != nil {
-		httpx.WriteError(w, err)
+		httpx.WriteError(w, r, err)
 		return
 	}
 

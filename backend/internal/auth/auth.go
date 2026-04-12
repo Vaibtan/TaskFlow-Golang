@@ -165,6 +165,9 @@ func (s *Service) issueToken(user User) (string, error) {
 
 func (s *Service) ParseToken(rawToken string) (Identity, error) {
 	token, err := jwt.Parse(rawToken, func(token *jwt.Token) (any, error) {
+		if token.Method != jwt.SigningMethodHS256 {
+			return nil, httpx.UnauthorizedError()
+		}
 		return s.secret, nil
 	})
 	if err != nil || !token.Valid {
@@ -199,13 +202,13 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		header := r.Header.Get("Authorization")
 		if !strings.HasPrefix(header, "Bearer ") {
-			httpx.WriteError(w, httpx.UnauthorizedError())
+			httpx.WriteError(w, r, httpx.UnauthorizedError())
 			return
 		}
 
 		identity, err := s.ParseToken(strings.TrimPrefix(header, "Bearer "))
 		if err != nil {
-			httpx.WriteError(w, err)
+			httpx.WriteError(w, r, err)
 			return
 		}
 
@@ -217,13 +220,13 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 func (s *Service) handleRegister(w http.ResponseWriter, r *http.Request) {
 	var req registerRequest
 	if err := httpx.DecodeJSON(r, &req); err != nil {
-		httpx.WriteError(w, httpx.ValidationError(map[string]string{"body": "is invalid"}))
+		httpx.WriteError(w, r, httpx.ValidationError(map[string]string{"body": "is invalid"}))
 		return
 	}
 
 	result, err := s.Register(r.Context(), req)
 	if err != nil {
-		httpx.WriteError(w, err)
+		httpx.WriteError(w, r, err)
 		return
 	}
 
@@ -233,13 +236,13 @@ func (s *Service) handleRegister(w http.ResponseWriter, r *http.Request) {
 func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req loginRequest
 	if err := httpx.DecodeJSON(r, &req); err != nil {
-		httpx.WriteError(w, httpx.ValidationError(map[string]string{"body": "is invalid"}))
+		httpx.WriteError(w, r, httpx.ValidationError(map[string]string{"body": "is invalid"}))
 		return
 	}
 
 	result, err := s.Login(r.Context(), req)
 	if err != nil {
-		httpx.WriteError(w, err)
+		httpx.WriteError(w, r, err)
 		return
 	}
 

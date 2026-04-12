@@ -134,6 +134,9 @@ func (s *Service) Create(ctx context.Context, identity auth.Identity, projectID 
 	if fields := validateCreate(req); len(fields) > 0 {
 		return Task{}, httpx.ValidationError(fields)
 	}
+	if err := s.validateAssigneeExists(ctx, req.AssigneeID); err != nil {
+		return Task{}, err
+	}
 
 	task := Task{}
 	err := s.db.QueryRow(ctx, `
@@ -180,6 +183,9 @@ func (s *Service) Update(ctx context.Context, identity auth.Identity, taskID uui
 
 	if fields := validateUpdate(req, isOwner); len(fields) > 0 {
 		return Task{}, httpx.ValidationError(fields)
+	}
+	if err := s.validateAssigneeExists(ctx, req.AssigneeID); err != nil {
+		return Task{}, err
 	}
 
 	title := task.Title
@@ -411,6 +417,21 @@ func defaultStatus(status *string) string {
 		return "todo"
 	}
 	return *status
+}
+
+func (s *Service) validateAssigneeExists(ctx context.Context, raw *string) error {
+	if raw == nil || strings.TrimSpace(*raw) == "" {
+		return nil
+	}
+
+	var exists bool
+	if err := s.db.QueryRow(ctx, `select exists(select 1 from users where id = $1)`, strings.TrimSpace(*raw)).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return httpx.ValidationError(map[string]string{"assignee_id": "does not exist"})
+	}
+	return nil
 }
 
 func parseNullableUUID(raw *string) *uuid.UUID {

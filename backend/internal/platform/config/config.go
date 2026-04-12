@@ -18,7 +18,7 @@ func Load() Config {
 		Environment:      getEnv("APP_ENV", "development"),
 		Port:             getEnv("PORT", "8080"),
 		DatabaseURL:      getEnv("DATABASE_URL", "postgres://taskflow:taskflow@db:5432/taskflow?sslmode=disable"),
-		JWTSecret:        getEnv("JWT_SECRET", "changeme"),
+		JWTSecret:        getEnv("JWT_SECRET", ""),
 		JWTTTLHours:      24,
 		SeedUserName:     getEnv("SEED_USER_NAME", "TaskFlow Demo"),
 		SeedUserEmail:    getEnv("SEED_USER_EMAIL", "test@example.com"),

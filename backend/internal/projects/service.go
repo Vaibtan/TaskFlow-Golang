@@ -83,20 +83,20 @@ func NewService(db *pgxpool.Pool) *Service {
 func (s *Service) List(ctx context.Context, identity auth.Identity, page, limit int) ([]Project, int, error) {
 	var total int
 	err := s.db.QueryRow(ctx, `
-		select count(distinct p.id)
+		select count(*)
 		from projects p
-		left join tasks t on t.project_id = p.id and t.assignee_id = $1
-		where p.owner_id = $1 or t.assignee_id = $1
+		where p.owner_id = $1
+		   or exists(select 1 from tasks t where t.project_id = p.id and t.assignee_id = $1)
 	`, identity.UserID).Scan(&total)
 	if err != nil {
 		return nil, 0, err
 	}
 
 	rows, err := s.db.Query(ctx, `
-		select distinct p.id, p.name, coalesce(p.description, ''), p.owner_id, p.created_at
+		select p.id, p.name, coalesce(p.description, ''), p.owner_id, p.created_at
 		from projects p
-		left join tasks t on t.project_id = p.id and t.assignee_id = $1
-		where p.owner_id = $1 or t.assignee_id = $1
+		where p.owner_id = $1
+		   or exists(select 1 from tasks t where t.project_id = p.id and t.assignee_id = $1)
 		order by p.created_at desc
 		limit $2 offset $3
 	`, identity.UserID, limit, (page-1)*limit)
@@ -246,6 +246,9 @@ func (s *Service) Stats(ctx context.Context, identity auth.Identity, projectID u
 		}
 		stats.ByStatus[status] = count
 	}
+	if err := statusRows.Err(); err != nil {
+		return StatsResponse{}, err
+	}
 
 	assigneeRows, err := s.db.Query(ctx, `
 		select t.assignee_id, coalesce(u.name, 'Unassigned'), count(*)
@@ -266,6 +269,9 @@ func (s *Service) Stats(ctx context.Context, identity auth.Identity, projectID u
 			return StatsResponse{}, err
 		}
 		stats.ByAssignee = append(stats.ByAssignee, item)
+	}
+	if err := assigneeRows.Err(); err != nil {
+		return StatsResponse{}, err
 	}
 
 	return stats, nil

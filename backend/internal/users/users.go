@@ -44,7 +44,7 @@ func (s *Service) handleSearch(w http.ResponseWriter, r *http.Request) {
 		limit 10
 	`, "%"+query+"%")
 	if err != nil {
-		httpx.WriteError(w, err)
+		httpx.WriteError(w, r, err)
 		return
 	}
 	defer rows.Close()
@@ -53,10 +53,14 @@ func (s *Service) handleSearch(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var user UserSummary
 		if err := rows.Scan(&user.ID, &user.Name, &user.Email); err != nil {
-			httpx.WriteError(w, err)
+			httpx.WriteError(w, r, err)
 			return
 		}
 		users = append(users, user)
+	}
+	if err := rows.Err(); err != nil {
+		httpx.WriteError(w, r, err)
+		return
 	}
 
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"users": users})

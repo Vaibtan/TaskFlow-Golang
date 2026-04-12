@@ -5,7 +5,7 @@ TaskFlow is a full-stack task management system built for the take-home assignme
 ## 1. Overview
 
 - **Backend**: Go modular monolith, `chi`, `pgx`, `golang-migrate`, `slog`
-- **Frontend**: React + TypeScript, React Router, TanStack Query, React Hook Form, Zod, Tailwind-based UI primitives
+- **Frontend**: React + TypeScript, React Router, TanStack Query, React Hook Form, Zod, custom Tailwind-based UI primitives
 - **Database**: PostgreSQL, run through Docker only
 - **Runtime**: Docker Compose brings up PostgreSQL, API, and frontend
 
@@ -27,7 +27,7 @@ TaskFlow is a full-stack task management system built for the take-home assignme
 Prerequisites: Docker and Docker Compose.
 
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/Vaibtan/TaskFlow-Golang.git
 cd TaskFlow-Golang
 cp .env.example .env
 docker compose up --build
@@ -101,6 +101,72 @@ Example auth response:
 - `DELETE /projects/:id`
 - `GET /projects/:id/stats`
 
+Example create project request:
+
+```json
+{
+  "name": "Launch planning",
+  "description": "Coordinate release tasks"
+}
+```
+
+Example project response:
+
+```json
+{
+  "id": "uuid",
+  "name": "Launch planning",
+  "description": "Coordinate release tasks",
+  "owner_id": "uuid",
+  "created_at": "2026-04-11T00:00:00Z"
+}
+```
+
+Example project detail response:
+
+```json
+{
+  "id": "uuid",
+  "name": "Launch planning",
+  "description": "Coordinate release tasks",
+  "owner_id": "uuid",
+  "created_at": "2026-04-11T00:00:00Z",
+  "tasks": [
+    {
+      "id": "uuid",
+      "title": "Create deployment checklist",
+      "status": "todo",
+      "priority": "high",
+      "project_id": "uuid",
+      "assignee_id": "uuid",
+      "created_by": "uuid",
+      "due_date": "2026-04-20",
+      "created_at": "2026-04-11T00:00:00Z",
+      "updated_at": "2026-04-11T00:00:00Z"
+    }
+  ]
+}
+```
+
+Example stats response:
+
+```json
+{
+  "by_status": {
+    "todo": 1,
+    "in_progress": 1,
+    "done": 1
+  },
+  "by_assignee": [
+    {
+      "assignee_id": "uuid",
+      "name": "TaskFlow Demo",
+      "count": 3
+    }
+  ]
+}
+```
+
 ### Tasks
 
 - `GET /projects/:id/tasks?status=&assignee=&page=&limit=`
@@ -108,11 +174,83 @@ Example auth response:
 - `PATCH /tasks/:id`
 - `DELETE /tasks/:id`
 
+Example create task request:
+
+```json
+{
+  "title": "Validate API contract",
+  "description": "Review all task endpoints from the UI",
+  "status": "in_progress",
+  "priority": "medium",
+  "assignee_id": "uuid",
+  "due_date": "2026-04-22"
+}
+```
+
+Example task response:
+
+```json
+{
+  "id": "uuid",
+  "title": "Validate API contract",
+  "description": "Review all task endpoints from the UI",
+  "status": "in_progress",
+  "priority": "medium",
+  "project_id": "uuid",
+  "assignee_id": "uuid",
+  "created_by": "uuid",
+  "due_date": "2026-04-22",
+  "created_at": "2026-04-11T00:00:00Z",
+  "updated_at": "2026-04-11T00:00:00Z"
+}
+```
+
+Example filtered task list response:
+
+```json
+{
+  "tasks": [
+    {
+      "id": "uuid",
+      "title": "Validate API contract",
+      "description": "Review all task endpoints from the UI",
+      "status": "in_progress",
+      "priority": "medium",
+      "project_id": "uuid",
+      "assignee_id": "uuid",
+      "created_by": "uuid",
+      "due_date": "2026-04-22",
+      "created_at": "2026-04-11T00:00:00Z",
+      "updated_at": "2026-04-11T00:00:00Z"
+    }
+  ],
+  "meta": {
+    "page": 1,
+    "limit": 12,
+    "total": 1
+  }
+}
+```
+
 ### Users
 
 - `GET /users?query=`
 
 Used by the task form to search assignees by name or email.
+
+Example user search response:
+
+```json
+{
+  "users": [
+    {
+      "id": "uuid",
+      "name": "TaskFlow Demo",
+      "email": "test@example.com"
+    }
+  ]
+}
+```
 
 ### Error responses
 
@@ -167,8 +305,8 @@ The backend integration tests expect PostgreSQL to be running. A simple path is:
 ```bash
 docker compose up -d db
 cd backend
-set TASKFLOW_TEST_DATABASE_URL=postgres://taskflow:taskflow@localhost:5432/taskflow?sslmode=disable
-go test ./...
+set TASKFLOW_TEST_DATABASE_URL=postgres://taskflow:taskflow@127.0.0.1:5432/taskflow?sslmode=disable
+go test -tags integration ./...
 ```
 
 ## 8. Saved Planning Docs
