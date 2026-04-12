@@ -13,15 +13,17 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/httpx"
+	platformmetrics "github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/metrics"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Service struct {
-	db       *pgxpool.Pool
-	secret   []byte
-	tokenTTL time.Duration
+	db        *pgxpool.Pool
+	secret    []byte
+	tokenTTL  time.Duration
+	telemetry platformmetrics.DomainRecorder
 }
 
 type User struct {
@@ -56,8 +58,12 @@ type contextKey string
 
 const identityContextKey contextKey = "identity"
 
-func NewService(db *pgxpool.Pool, secret string, ttl time.Duration) *Service {
-	return &Service{db: db, secret: []byte(secret), tokenTTL: ttl}
+func NewService(db *pgxpool.Pool, secret string, ttl time.Duration, telemetry platformmetrics.DomainRecorder) *Service {
+	if telemetry == nil {
+		telemetry = platformmetrics.NewNoopDomainRecorder()
+	}
+
+	return &Service{db: db, secret: []byte(secret), tokenTTL: ttl, telemetry: telemetry}
 }
 
 func (s *Service) MountRoutes(router chi.Router) {
@@ -65,7 +71,11 @@ func (s *Service) MountRoutes(router chi.Router) {
 	router.Post("/login", s.handleLogin)
 }
 
-func (s *Service) Register(ctx context.Context, req registerRequest) (AuthResult, error) {
+func (s *Service) Register(ctx context.Context, req registerRequest) (result AuthResult, err error) {
+	defer func() {
+		s.telemetry.ObserveAuthAttempt("register", platformmetrics.ResultLabel(err))
+	}()
+
 	fields := make(map[string]string)
 	if strings.TrimSpace(req.Name) == "" {
 		fields["name"] = "is required"
@@ -103,7 +113,8 @@ func (s *Service) Register(ctx context.Context, req registerRequest) (AuthResult
 		return AuthResult{}, err
 	}
 
-	token, err := s.issueToken(user)
+	var token string
+	token, err = s.issueToken(user)
 	if err != nil {
 		return AuthResult{}, err
 	}
@@ -111,7 +122,11 @@ func (s *Service) Register(ctx context.Context, req registerRequest) (AuthResult
 	return AuthResult{Token: token, User: user}, nil
 }
 
-func (s *Service) Login(ctx context.Context, req loginRequest) (AuthResult, error) {
+func (s *Service) Login(ctx context.Context, req loginRequest) (result AuthResult, err error) {
+	defer func() {
+		s.telemetry.ObserveAuthAttempt("login", platformmetrics.ResultLabel(err))
+	}()
+
 	fields := make(map[string]string)
 	if strings.TrimSpace(req.Email) == "" {
 		fields["email"] = "is required"
@@ -127,7 +142,7 @@ func (s *Service) Login(ctx context.Context, req loginRequest) (AuthResult, erro
 		user         User
 		passwordHash string
 	)
-	err := s.db.QueryRow(
+	err = s.db.QueryRow(
 		ctx,
 		`select id, name, email, created_at, password_hash from users where email = lower($1)`,
 		strings.TrimSpace(req.Email),
@@ -143,7 +158,8 @@ func (s *Service) Login(ctx context.Context, req loginRequest) (AuthResult, erro
 		return AuthResult{}, httpx.UnauthorizedError()
 	}
 
-	token, err := s.issueToken(user)
+	var token string
+	token, err = s.issueToken(user)
 	if err != nil {
 		return AuthResult{}, err
 	}

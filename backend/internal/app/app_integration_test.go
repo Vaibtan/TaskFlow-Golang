@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/app"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/config"
@@ -116,6 +118,210 @@ func TestUpdateTaskRejectsUnknownAssignee(t *testing.T) {
 	})
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for unknown assignee, got %d: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestMetricsTrackAuthAttemptsByEndpointAndResult(t *testing.T) {
+	server := newTestServer(t)
+
+	registerPayload := map[string]string{
+		"name":     "Telemetry User",
+		"email":    "telemetry@example.com",
+		"password": "password123",
+	}
+	registerRecorder := doJSONRequest(t, server, http.MethodPost, "/auth/register", "", registerPayload)
+	if registerRecorder.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", registerRecorder.Code, registerRecorder.Body.String())
+	}
+
+	loginRecorder := doJSONRequest(t, server, http.MethodPost, "/auth/login", "", map[string]string{
+		"email":    "telemetry@example.com",
+		"password": "password123",
+	})
+	if loginRecorder.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", loginRecorder.Code, loginRecorder.Body.String())
+	}
+
+	failedLoginRecorder := doJSONRequest(t, server, http.MethodPost, "/auth/login", "", map[string]string{
+		"email":    "telemetry@example.com",
+		"password": "wrong-password",
+	})
+	if failedLoginRecorder.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d: %s", failedLoginRecorder.Code, failedLoginRecorder.Body.String())
+	}
+
+	metrics := scrapeMetrics(t, server)
+	expected := []string{
+		`taskflow_auth_attempts_total{endpoint="register",result="success"} 1`,
+		`taskflow_auth_attempts_total{endpoint="login",result="success"} 1`,
+		`taskflow_auth_attempts_total{endpoint="login",result="unauthorized"} 1`,
+	}
+	for _, fragment := range expected {
+		if !strings.Contains(metrics, fragment) {
+			t.Fatalf("expected metrics output to contain %q, got %s", fragment, metrics)
+		}
+	}
+}
+
+func TestMetricsTrackProjectAndTaskMutations(t *testing.T) {
+	server := newTestServer(t)
+
+	ownerToken := loginSeedUser(t, server)
+	projectID := createProject(t, server, ownerToken, "Telemetry Project")
+
+	projectUpdateRecorder := doJSONRequest(t, server, http.MethodPatch, "/projects/"+projectID, ownerToken, map[string]string{
+		"name":        "Telemetry Project Updated",
+		"description": "Updated for metrics assertions",
+	})
+	if projectUpdateRecorder.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", projectUpdateRecorder.Code, projectUpdateRecorder.Body.String())
+	}
+
+	taskID := createTask(t, server, ownerToken, projectID, "Tracked task", "test@example.com")
+
+	taskUpdateRecorder := doJSONRequest(t, server, http.MethodPatch, "/tasks/"+taskID, ownerToken, map[string]string{
+		"title":  "Tracked task updated",
+		"status": "done",
+	})
+	if taskUpdateRecorder.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", taskUpdateRecorder.Code, taskUpdateRecorder.Body.String())
+	}
+
+	taskDeleteRecorder := doJSONRequest(t, server, http.MethodDelete, "/tasks/"+taskID, ownerToken, nil)
+	if taskDeleteRecorder.Code != http.StatusNoContent {
+		t.Fatalf("expected 204, got %d: %s", taskDeleteRecorder.Code, taskDeleteRecorder.Body.String())
+	}
+
+	projectDeleteRecorder := doJSONRequest(t, server, http.MethodDelete, "/projects/"+projectID, ownerToken, nil)
+	if projectDeleteRecorder.Code != http.StatusNoContent {
+		t.Fatalf("expected 204, got %d: %s", projectDeleteRecorder.Code, projectDeleteRecorder.Body.String())
+	}
+
+	metrics := scrapeMetrics(t, server)
+	expected := []string{
+		`taskflow_project_mutations_total{action="create",result="success"} 1`,
+		`taskflow_project_mutations_total{action="update",result="success"} 1`,
+		`taskflow_project_mutations_total{action="delete",result="success"} 1`,
+		`taskflow_task_mutations_total{action="create",result="success"} 1`,
+		`taskflow_task_mutations_total{action="update",result="success"} 1`,
+		`taskflow_task_mutations_total{action="delete",result="success"} 1`,
+	}
+	for _, fragment := range expected {
+		if !strings.Contains(metrics, fragment) {
+			t.Fatalf("expected metrics output to contain %q, got %s", fragment, metrics)
+		}
+	}
+}
+
+func TestMetricsTrackTaskStatusTransitions(t *testing.T) {
+	server := newTestServer(t)
+
+	ownerToken := loginSeedUser(t, server)
+	projectID := createProject(t, server, ownerToken, "Transition Project")
+	taskID := createTask(t, server, ownerToken, projectID, "Transition task", "test@example.com")
+
+	updateRecorder := doJSONRequest(t, server, http.MethodPatch, "/tasks/"+taskID, ownerToken, map[string]string{
+		"status": "in_progress",
+	})
+	if updateRecorder.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", updateRecorder.Code, updateRecorder.Body.String())
+	}
+
+	metrics := scrapeMetrics(t, server)
+	fragment := `taskflow_task_status_transitions_total{from_status="todo",to_status="in_progress"} 1`
+	if !strings.Contains(metrics, fragment) {
+		t.Fatalf("expected metrics output to contain %q, got %s", fragment, metrics)
+	}
+}
+
+func TestProjectInsightsSummarizeWorkloadThroughputAndActivity(t *testing.T) {
+	server := newTestServer(t)
+
+	ownerToken := loginSeedUser(t, server)
+	projectID := createProject(t, server, ownerToken, "Insights Project")
+	doneTaskID := createTask(t, server, ownerToken, projectID, "Completed task", "test@example.com")
+
+	overdueDate := time.Now().AddDate(0, 0, -2).Format("2006-01-02")
+	overdueRecorder := doJSONRequest(t, server, http.MethodPost, "/projects/"+projectID+"/tasks", ownerToken, map[string]string{
+		"title":       "Overdue task",
+		"description": "Should count as overdue",
+		"priority":    "high",
+		"assignee_id": lookupUserIDByQuery(t, server, ownerToken, "test@example.com"),
+		"due_date":    overdueDate,
+	})
+	if overdueRecorder.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", overdueRecorder.Code, overdueRecorder.Body.String())
+	}
+
+	progressRecorder := doJSONRequest(t, server, http.MethodPatch, "/tasks/"+doneTaskID, ownerToken, map[string]string{
+		"status": "in_progress",
+	})
+	if progressRecorder.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", progressRecorder.Code, progressRecorder.Body.String())
+	}
+
+	doneRecorder := doJSONRequest(t, server, http.MethodPatch, "/tasks/"+doneTaskID, ownerToken, map[string]string{
+		"status": "done",
+	})
+	if doneRecorder.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", doneRecorder.Code, doneRecorder.Body.String())
+	}
+
+	insightsRecorder := doJSONRequest(t, server, http.MethodGet, "/projects/"+projectID+"/insights?window=30d", ownerToken, nil)
+	if insightsRecorder.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", insightsRecorder.Code, insightsRecorder.Body.String())
+	}
+
+	var response struct {
+		Summary struct {
+			TotalTasks           int     `json:"total_tasks"`
+			OverdueTasks         int     `json:"overdue_tasks"`
+			CompletedInWindow    int     `json:"completed_in_window"`
+			AverageCycleTimeDays float64 `json:"average_cycle_time_days"`
+		} `json:"summary"`
+		ByStatus           map[string]int `json:"by_status"`
+		ByPriority         map[string]int `json:"by_priority"`
+		WorkloadByAssignee []struct {
+			Name    string `json:"name"`
+			Total   int    `json:"total"`
+			Overdue int    `json:"overdue"`
+		} `json:"workload_by_assignee"`
+		Throughput []struct {
+			Date      string `json:"date"`
+			Completed int    `json:"completed"`
+		} `json:"throughput"`
+		RecentActivity []struct {
+			EventType string `json:"event_type"`
+			TaskTitle string `json:"task_title"`
+		} `json:"recent_activity"`
+	}
+	if err := json.Unmarshal(insightsRecorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("unmarshal insights response: %v", err)
+	}
+
+	if response.Summary.TotalTasks != 2 {
+		t.Fatalf("expected 2 total tasks, got %d", response.Summary.TotalTasks)
+	}
+	if response.Summary.OverdueTasks != 1 {
+		t.Fatalf("expected 1 overdue task, got %d", response.Summary.OverdueTasks)
+	}
+	if response.Summary.CompletedInWindow != 1 {
+		t.Fatalf("expected 1 completed task in window, got %d", response.Summary.CompletedInWindow)
+	}
+	if response.ByStatus["done"] != 1 || response.ByStatus["todo"] != 1 {
+		t.Fatalf("unexpected by_status payload: %+v", response.ByStatus)
+	}
+	if response.ByPriority["high"] != 1 || response.ByPriority["medium"] != 1 {
+		t.Fatalf("unexpected by_priority payload: %+v", response.ByPriority)
+	}
+	if len(response.WorkloadByAssignee) == 0 || response.WorkloadByAssignee[0].Total < 2 {
+		t.Fatalf("expected workload data, got %+v", response.WorkloadByAssignee)
+	}
+	if len(response.Throughput) == 0 {
+		t.Fatalf("expected throughput data, got %+v", response.Throughput)
+	}
+	if len(response.RecentActivity) < 3 {
+		t.Fatalf("expected recent activity entries, got %+v", response.RecentActivity)
 	}
 }
 
@@ -275,25 +481,11 @@ func createProject(t *testing.T, server *httptest.Server, token, name string) st
 func createTask(t *testing.T, server *httptest.Server, token, projectID, title, assigneeEmail string) string {
 	t.Helper()
 
-	searchRecorder := doJSONRequest(t, server, http.MethodGet, "/users?query="+assigneeEmail, token, nil)
-	if searchRecorder.Code != http.StatusOK {
-		t.Fatalf("search users: %d %s", searchRecorder.Code, searchRecorder.Body.String())
-	}
-
-	var searchResponse struct {
-		Users []struct {
-			ID string `json:"id"`
-		} `json:"users"`
-	}
-	if err := json.Unmarshal(searchRecorder.Body.Bytes(), &searchResponse); err != nil {
-		t.Fatalf("unmarshal search response: %v", err)
-	}
-
 	recorder := doJSONRequest(t, server, http.MethodPost, "/projects/"+projectID+"/tasks", token, map[string]string{
 		"title":       title,
 		"description": "Created during integration tests",
 		"priority":    "medium",
-		"assignee_id": searchResponse.Users[0].ID,
+		"assignee_id": lookupUserIDByQuery(t, server, token, assigneeEmail),
 	})
 	if recorder.Code != http.StatusCreated {
 		t.Fatalf("create task: %d %s", recorder.Code, recorder.Body.String())
@@ -306,6 +498,29 @@ func createTask(t *testing.T, server *httptest.Server, token, projectID, title, 
 		t.Fatalf("unmarshal task response: %v", err)
 	}
 	return response.ID
+}
+
+func lookupUserIDByQuery(t *testing.T, server *httptest.Server, token, query string) string {
+	t.Helper()
+
+	searchRecorder := doJSONRequest(t, server, http.MethodGet, "/users?query="+query, token, nil)
+	if searchRecorder.Code != http.StatusOK {
+		t.Fatalf("search users: %d %s", searchRecorder.Code, searchRecorder.Body.String())
+	}
+
+	var searchResponse struct {
+		Users []struct {
+			ID string `json:"id"`
+		} `json:"users"`
+	}
+	if err := json.Unmarshal(searchRecorder.Body.Bytes(), &searchResponse); err != nil {
+		t.Fatalf("unmarshal search response: %v", err)
+	}
+	if len(searchResponse.Users) == 0 {
+		t.Fatalf("expected at least one user for query %q", query)
+	}
+
+	return searchResponse.Users[0].ID
 }
 
 func doJSONRequest(t *testing.T, server *httptest.Server, method, path, token string, body any) *httptest.ResponseRecorder {
@@ -339,6 +554,17 @@ func extractToken(t *testing.T, body []byte) string {
 		t.Fatalf("unmarshal auth response: %v", err)
 	}
 	return response.Token
+}
+
+func scrapeMetrics(t *testing.T, server *httptest.Server) string {
+	t.Helper()
+
+	recorder := doJSONRequest(t, server, http.MethodGet, "/metrics", "", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("scrape metrics: %d %s", recorder.Code, recorder.Body.String())
+	}
+
+	return recorder.Body.String()
 }
 
 func getenv(key, fallback string) string {

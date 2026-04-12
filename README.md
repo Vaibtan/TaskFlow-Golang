@@ -1,58 +1,277 @@
 # TaskFlow
 
-TaskFlow is a full-stack task management system built for the take-home assignment in [TASK.md](TASK.md). It includes JWT authentication, project and task management, relational authorization rules, PostgreSQL migrations, Docker-first local setup, and a responsive React workspace.
+TaskFlow is a full-stack task management system built for the take-home assignment in [TASK.md](TASK.md). It includes JWT authentication, project and task management, relational authorization rules, PostgreSQL migrations, Docker-first local setup, Prometheus and Grafana telemetry, and a responsive React workspace with in-app project insights.
 
 ## 1. Overview
 
-- **Backend**: Go modular monolith, `chi`, `pgx`, `golang-migrate`, `slog`
+- **Backend**: Go modular monolith, `chi`, `pgx`, `golang-migrate`, `slog`, Prometheus instrumentation
 - **Frontend**: React + TypeScript, React Router, TanStack Query, React Hook Form, Zod, custom Tailwind-based UI primitives
 - **Database**: PostgreSQL, run through Docker only
-- **Runtime**: Docker Compose brings up PostgreSQL, API, and frontend
+- **Monitoring**: Prometheus + Grafana for operational telemetry, plus an in-app project insights dashboard
+- **Runtime**: Docker Compose brings up PostgreSQL, API, frontend, Prometheus, and Grafana
 
-## 2. Architecture Decisions
+## 2. Implemented Components
+
+### Backend
+
+- **Auth module**: registration, login, bcrypt hashing, JWT issuance, bearer auth middleware
+- **Projects module**: create, list, detail, update, delete, stats, and insights APIs
+- **Tasks module**: create, update, delete, filters, assignee validation, authorization, task event recording
+- **Users module**: authenticated assignee search by name or email
+- **Platform module**: config loading, DB connection, migrations, seed flow, structured logging, graceful shutdown, health and readiness checks, Prometheus metrics
+
+### Frontend
+
+- **Session flow**: register, login, persisted auth, protected routes
+- **Projects workspace**: projects list, project detail shell, board-first task view
+- **Task interactions**: create/edit modal, assignee search, optimistic status updates, drag-and-drop status movement
+- **Insights view**: project summary cards, status and priority distributions, throughput trend, assignee workload, recent activity
+- **UI foundation**: responsive layout, explicit loading/error/empty states, dark mode persistence
+
+### Data and Analytics
+
+- **Schema migrations**: versioned up/down SQL migrations managed at API startup
+- **Seed data**: idempotent demo user, demo project, demo tasks, and seed task events
+- **Lifecycle analytics**: `completed_at` tracking plus `task_events` for create, update, status change, assignee change, and delete
+
+### Operations
+
+- **Prometheus metrics**: HTTP traffic, latency, in-flight requests, auth/project/task counters, DB pool metrics, Go runtime metrics
+- **Grafana dashboard**: preprovisioned operational dashboard for local review and debugging
+- **Docker stack**: PostgreSQL, API, frontend, Prometheus, and Grafana
+
+## 3. System Design Diagram
+
+```mermaid
+flowchart LR
+    U[User Browser]
+    FE[React Frontend<br/>Nginx-served SPA]
+    API[Go API<br/>chi modular monolith]
+    DB[(PostgreSQL)]
+    PROM[Prometheus]
+    GRAF[Grafana]
+
+    subgraph Backend Modules
+        AUTH[Auth]
+        PROJ[Projects]
+        TASK[Tasks]
+        USERS[Users]
+        PLATFORM[Platform<br/>config, migrations, logging, metrics]
+    end
+
+    subgraph Product Analytics
+        TASKS_TABLE[(tasks)]
+        EVENTS_TABLE[(task_events)]
+    end
+
+    U -->|HTTP| FE
+    FE -->|/api| API
+    API --> AUTH
+    API --> PROJ
+    API --> TASK
+    API --> USERS
+    API --> PLATFORM
+    AUTH --> DB
+    PROJ --> DB
+    TASK --> DB
+    USERS --> DB
+    DB --> TASKS_TABLE
+    DB --> EVENTS_TABLE
+    API -->|/metrics| PROM
+    PROM --> GRAF
+    FE -->|Insights API| API
+```
+
+## 4. Architecture Decisions
 
 - I kept the backend as a modular monolith instead of over-engineering it into multiple services. That keeps the system easier to reason about while still allowing clear domain boundaries across auth, projects, tasks, users, and platform concerns.
 - PostgreSQL is managed only through Docker so the project stays reproducible and reviewers do not need a host database install.
 - Migrations run automatically on API startup, and seeding is idempotent. That keeps `docker compose up` as the primary happy path.
-- Authorization is explicit and deliberate:
-- project owner controls project metadata and all task fields
-- visible collaborators can create tasks in accessible projects
-- assignees can update only the status of tasks assigned to them
-- owner or task creator can delete tasks
+- Operational telemetry is intentionally separate from product analytics. Prometheus and Grafana track service health and API behavior, while the app's project insights tab is backed by explicit task lifecycle data in PostgreSQL.
+- Authorization is explicit and deliberate.
+- Project owner controls project metadata and all task fields.
+- Visible collaborators can create tasks in accessible projects.
+- Assignees can update only the status of tasks assigned to them.
+- Owner or task creator can delete tasks.
 - The frontend is board-first because task status is the most important state transition in this product. Filters, optimistic status updates, and visible loading/error/empty states are treated as core UX, not polish.
+- The backend records task lifecycle events and completion timestamps so throughput, recent activity, workload, and cycle-time reporting are based on durable domain data rather than guessed from `updated_at`.
 - Real-time updates are intentionally left out of the first implementation even though the design can accommodate them later. The priority here was correctness, reviewability, and a strong Docker path.
 
-## 3. Running Locally
+## 5. Prerequisites
 
-Prerequisites: Docker and Docker Compose.
+- Docker Desktop or Docker Engine with Docker Compose
+- Optional for backend-only local development: Go `1.24.13`
+- Optional for frontend tooling and tests: Node.js `22.x` and npm
+
+PostgreSQL is supported through Docker only. There is no host-installed database workflow for this repo.
+
+## 6. Environment Setup
+
+Clone the repo:
 
 ```bash
 git clone https://github.com/Vaibtan/TaskFlow-Golang.git
 cd TaskFlow-Golang
-cp .env.example .env
-docker compose up --build
 ```
 
-Apps:
+Create the local environment file:
+
+PowerShell:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Bash:
+
+```bash
+cp .env.example .env
+```
+
+Review `.env` and set a real `JWT_SECRET` before running the app.
+
+### Required Environment Variables
+
+The `.env.example` file is the source of truth. The important variables are:
+
+| Variable | Purpose |
+|---|---|
+| `POSTGRES_DB` | PostgreSQL database name |
+| `POSTGRES_USER` | PostgreSQL user |
+| `POSTGRES_PASSWORD` | PostgreSQL password |
+| `POSTGRES_PORT` | Host port mapped to PostgreSQL |
+| `JWT_SECRET` | Required secret for signing JWT tokens |
+| `SEED_USER_NAME` | Demo user display name |
+| `SEED_USER_EMAIL` | Demo user login email |
+| `SEED_USER_PASSWORD` | Demo user login password |
+
+## 7. Supported Local Run Modes
+
+### Option A: Full stack with Docker Compose
+
+This is the primary and fully supported local workflow.
+
+```bash
+docker compose up --build -d
+```
+
+Startup sequence:
+
+1. PostgreSQL starts and exposes a health check.
+2. The Go API waits for PostgreSQL, runs migrations, restores seed data, and exposes health and metrics endpoints.
+3. The frontend starts behind Nginx and proxies `/api` requests to the API.
+4. Prometheus scrapes `/metrics`.
+5. Grafana provisions its Prometheus datasource and dashboard.
+
+Applications and dashboards:
 
 - Frontend: `http://localhost:3000`
 - API: `http://localhost:8080`
 - Health check: `http://localhost:8080/healthz`
+- Readiness check: `http://localhost:8080/readyz`
+- Metrics endpoint: `http://localhost:8080/metrics`
+- Prometheus: `http://localhost:9090`
+- Grafana: `http://localhost:3001` (`admin` / `admin`)
 
-PostgreSQL runs inside Docker only and is exposed on `${POSTGRES_PORT}` from `.env`.
+Useful commands:
 
-## 4. Running Migrations
+```bash
+docker compose logs -f
+docker compose down
+docker compose down -v
+```
 
-Migrations run automatically when the API container starts.
+`docker compose down -v` removes the PostgreSQL volume and recreates the database from scratch on the next startup.
+
+### Option B: Run PostgreSQL in Docker and the Go API locally
+
+Use this if you want to develop or debug the backend with your local Go toolchain.
+
+Start only PostgreSQL:
+
+```bash
+docker compose up -d db
+```
+
+Then run the API from the `backend` directory with the same settings used by Docker Compose.
+
+PowerShell:
+
+```powershell
+cd backend
+$env:APP_ENV = "development"
+$env:PORT = "8080"
+$env:DATABASE_URL = "postgres://taskflow:taskflow@127.0.0.1:5432/taskflow?sslmode=disable"
+$env:JWT_SECRET = "replace-me-with-a-long-random-secret"
+$env:SEED_USER_NAME = "TaskFlow Demo"
+$env:SEED_USER_EMAIL = "test@example.com"
+$env:SEED_USER_PASSWORD = "password123"
+go run ./cmd/api
+```
+
+Bash:
+
+```bash
+cd backend
+APP_ENV=development \
+PORT=8080 \
+DATABASE_URL=postgres://taskflow:taskflow@127.0.0.1:5432/taskflow?sslmode=disable \
+JWT_SECRET=replace-me-with-a-long-random-secret \
+SEED_USER_NAME="TaskFlow Demo" \
+SEED_USER_EMAIL=test@example.com \
+SEED_USER_PASSWORD=password123 \
+go run ./cmd/api
+```
+
+Notes:
+
+- This mode supports backend development and API testing locally.
+- The frontend is not currently wired for standalone `npm run dev`. The production frontend talks to the backend through the Nginx `/api` proxy inside Docker.
+- If you want to use the frontend UI, use the full Docker Compose workflow above.
+
+## 8. End-to-End Verification
+
+After `docker compose up --build -d`, verify the full system:
+
+```bash
+docker compose ps
+```
+
+Check the API:
+
+```bash
+curl http://localhost:8080/healthz
+curl http://localhost:8080/readyz
+curl http://localhost:8080/metrics
+```
+
+Check the operational stack:
+
+- Open `http://localhost:9090` and confirm the `up` target for `taskflow-api`
+- Open `http://localhost:3001` and confirm the TaskFlow dashboard loads
+
+Check the product:
+
+- Open `http://localhost:3000`
+- Log in with the seeded user credentials below
+- Open a project board
+- Create or move a task
+- Switch to the `Insights` view and confirm throughput, workload, and activity are visible
+
+## 9. Migrations and Seeding
+
+Migrations run automatically when the API starts.
+
+The seed flow is idempotent and restores the demo user/project/task data on startup.
 
 If you want to recreate the database state from scratch:
 
 ```bash
 docker compose down -v
-docker compose up --build
+docker compose up --build -d
 ```
 
-## 5. Test Credentials
+## 10. Test Credentials
 
 ```text
 Email:    test@example.com
@@ -61,7 +280,7 @@ Password: password123
 
 These credentials are seeded automatically on startup.
 
-## 6. API Reference
+## 11. API Reference
 
 ### Auth
 
@@ -100,6 +319,7 @@ Example auth response:
 - `PATCH /projects/:id`
 - `DELETE /projects/:id`
 - `GET /projects/:id/stats`
+- `GET /projects/:id/insights?window=7d|30d|90d`
 
 Example create project request:
 
@@ -162,6 +382,59 @@ Example stats response:
       "assignee_id": "uuid",
       "name": "TaskFlow Demo",
       "count": 3
+    }
+  ]
+}
+```
+
+Example insights response:
+
+```json
+{
+  "summary": {
+    "total_tasks": 6,
+    "overdue_tasks": 1,
+    "completed_last_7_days": 2,
+    "average_cycle_time_days": 3.5
+  },
+  "by_status": {
+    "todo": 2,
+    "in_progress": 2,
+    "done": 2
+  },
+  "by_priority": {
+    "low": 1,
+    "medium": 3,
+    "high": 2
+  },
+  "workload_by_assignee": [
+    {
+      "assignee_id": "uuid",
+      "name": "TaskFlow Demo",
+      "total": 4,
+      "overdue": 1,
+      "done": 2
+    }
+  ],
+  "throughput": [
+    {
+      "date": "2026-04-11",
+      "completed": 1
+    },
+    {
+      "date": "2026-04-12",
+      "completed": 1
+    }
+  ],
+  "recent_activity": [
+    {
+      "event_type": "task_status_changed",
+      "task_id": "uuid",
+      "task_title": "Validate API contract",
+      "actor_name": "TaskFlow Demo",
+      "occurred_at": "2026-04-12T10:30:00Z",
+      "from_status": "in_progress",
+      "to_status": "done"
     }
   ]
 }
@@ -252,6 +525,12 @@ Example user search response:
 }
 ```
 
+### Observability
+
+- `GET /metrics`
+
+Used by Prometheus to scrape operational telemetry such as request rate, latency, in-flight requests, auth/project/task mutation counters, DB pool health, and Go runtime metrics.
+
 ### Error responses
 
 Validation errors:
@@ -289,32 +568,78 @@ Not found:
 }
 ```
 
-## 7. Running Tests
+## 12. Running Tests
 
 Frontend:
 
 ```bash
 cd frontend
+npm install
 npm test
+npm run build
+npm run lint
 ```
 
 Backend:
 
-The backend integration tests expect PostgreSQL to be running. A simple path is:
+The backend unit tests do not require PostgreSQL:
+
+```bash
+cd backend
+go test ./...
+go vet ./...
+```
+
+The backend integration tests expect PostgreSQL to be running. Start PostgreSQL first:
 
 ```bash
 docker compose up -d db
 cd backend
-set TASKFLOW_TEST_DATABASE_URL=postgres://taskflow:taskflow@127.0.0.1:5432/taskflow?sslmode=disable
+```
+
+PowerShell:
+
+```powershell
+$env:TASKFLOW_TEST_DATABASE_URL = "postgres://taskflow:taskflow@127.0.0.1:5432/taskflow?sslmode=disable"
 go test -tags integration ./...
 ```
 
-## 8. Saved Planning Docs
+Bash:
+
+```bash
+TASKFLOW_TEST_DATABASE_URL=postgres://taskflow:taskflow@127.0.0.1:5432/taskflow?sslmode=disable go test -tags integration ./...
+```
+
+Optional full local verification order:
+
+```bash
+docker compose up --build -d
+cd backend && go test ./...
+cd backend && TASKFLOW_TEST_DATABASE_URL=postgres://taskflow:taskflow@127.0.0.1:5432/taskflow?sslmode=disable go test -tags integration ./...
+cd frontend && npm test
+cd frontend && npm run build
+cd frontend && npm run lint
+```
+
+## 13. Repository Layout
+
+```text
+backend/                 Go API, migrations, seeds, Dockerfile
+frontend/                React app and frontend Dockerfile
+ops/prometheus/          Prometheus scrape configuration
+ops/grafana/             Grafana provisioning and dashboard JSON
+docs/                    PRD and supporting documentation
+plans/                   Checklist-based implementation plans
+docker-compose.yml       Local orchestration for the full stack
+TASK.md                  Assignment requirements
+```
+
+## 14. Saved Planning Docs
 
 - PRD: [docs/taskflow-prd.md](docs/taskflow-prd.md)
 - Implementation plan: [plans/taskflow-implementation.md](plans/taskflow-implementation.md)
 
-## 9. What I'd Do With More Time
+## 15. What I'd Do With More Time
 
 - Add a collaborator membership model instead of deriving collaboration from assigned work.
 - Add backend audit events for task mutations and ownership-sensitive actions.

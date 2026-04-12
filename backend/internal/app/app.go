@@ -16,6 +16,7 @@ import (
 	platformdb "github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/db"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/httpx"
 	platformlogger "github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/logger"
+	platformmetrics "github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/metrics"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/projects"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/tasks"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/users"
@@ -52,15 +53,17 @@ func New(cfg config.Config, log *slog.Logger) (*App, error) {
 		return nil, err
 	}
 
-	authService := auth.NewService(dbPool, cfg.JWTSecret, time.Duration(cfg.JWTTTLHours)*time.Hour)
-	projectService := projects.NewService(dbPool)
-	taskService := tasks.NewService(dbPool)
+	metricsService := platformmetrics.New(platformmetrics.WithDBStatsProvider(platformmetrics.NewPGXPoolStatsProvider(dbPool)))
+	authService := auth.NewService(dbPool, cfg.JWTSecret, time.Duration(cfg.JWTTTLHours)*time.Hour, metricsService)
+	projectService := projects.NewService(dbPool, metricsService)
+	taskService := tasks.NewService(dbPool, metricsService)
 	userService := users.NewService(dbPool)
 
 	router := chi.NewRouter()
 	router.Use(chiMiddleware.RequestID)
 	router.Use(chiMiddleware.RealIP)
 	router.Use(chiMiddleware.Recoverer)
+	router.Use(metricsService.Middleware)
 	router.Use(loggingMiddleware(log))
 
 	router.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -69,6 +72,7 @@ func New(cfg config.Config, log *slog.Logger) (*App, error) {
 	router.Get("/readyz", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 	})
+	router.Handle("/metrics", metricsService.Handler())
 
 	router.Route("/auth", authService.MountRoutes)
 

@@ -3,6 +3,7 @@ package projects
 import (
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -18,6 +19,7 @@ func (s *Service) MountRoutes(router chi.Router) {
 	router.Patch("/{projectID}", s.handleUpdate)
 	router.Delete("/{projectID}", s.handleDelete)
 	router.Get("/{projectID}/stats", s.handleStats)
+	router.Get("/{projectID}/insights", s.handleInsights)
 }
 
 func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
@@ -126,6 +128,29 @@ func (s *Service) handleStats(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, stats)
 }
 
+func (s *Service) handleInsights(w http.ResponseWriter, r *http.Request) {
+	identity, _ := auth.IdentityFromContext(r.Context())
+	projectID, err := uuid.Parse(chi.URLParam(r, "projectID"))
+	if err != nil {
+		httpx.WriteError(w, r, httpx.NotFoundError())
+		return
+	}
+
+	window, err := parseInsightsWindow(r.URL.Query().Get("window"))
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+
+	insights, err := s.Insights(r.Context(), identity, projectID, window)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+
+	httpx.WriteJSON(w, http.StatusOK, insights)
+}
+
 func parsePage(r *http.Request) (int, int) {
 	page := 1
 	limit := 12
@@ -140,4 +165,17 @@ func parsePage(r *http.Request) (int, int) {
 		}
 	}
 	return page, limit
+}
+
+func parseInsightsWindow(raw string) (time.Duration, error) {
+	switch raw {
+	case "", "30d":
+		return 30 * 24 * time.Hour, nil
+	case "7d":
+		return 7 * 24 * time.Hour, nil
+	case "90d":
+		return 90 * 24 * time.Hour, nil
+	default:
+		return 0, httpx.ValidationError(map[string]string{"window": "must be one of 7d, 30d, or 90d"})
+	}
 }

@@ -3,7 +3,7 @@ import { useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 
 import { api, ApiError } from '../../lib/api'
-import type { Task } from '../../lib/types'
+import type { ProjectInsights, Task } from '../../lib/types'
 import { useSession } from '../auth/session'
 import { TaskModal } from '../tasks/TaskModal'
 
@@ -31,6 +31,8 @@ export function ProjectDetailPage() {
   const [modalState, setModalState] = useState<{ mode: 'create' | 'edit'; task?: Task } | null>(null)
   const [draggingTaskId, setDraggingTaskId] = useState<string | null>(null)
   const [inlineError, setInlineError] = useState<string | null>(null)
+  const [activeView, setActiveView] = useState<'board' | 'insights'>('board')
+  const [insightsWindow, setInsightsWindow] = useState<'7d' | '30d' | '90d'>('30d')
 
   const projectQuery = useQuery({
     queryKey: ['project', projectId],
@@ -46,6 +48,12 @@ export function ProjectDetailPage() {
   const statsQuery = useQuery({
     queryKey: ['project-stats', projectId],
     queryFn: () => api.getProjectStats(token!, projectId),
+    enabled: Boolean(projectId),
+  })
+
+  const insightsQuery = useQuery({
+    queryKey: ['project-insights', projectId, insightsWindow],
+    queryFn: () => api.getProjectInsights(token!, projectId, insightsWindow),
     enabled: Boolean(projectId),
   })
 
@@ -79,6 +87,7 @@ export function ProjectDetailPage() {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['tasks', projectId] }),
         queryClient.invalidateQueries({ queryKey: ['project-stats', projectId] }),
+        queryClient.invalidateQueries({ queryKey: ['project-insights', projectId] }),
       ])
     },
   })
@@ -90,6 +99,7 @@ export function ProjectDetailPage() {
         queryClient.invalidateQueries({ queryKey: ['tasks', projectId] }),
         queryClient.invalidateQueries({ queryKey: ['project', projectId] }),
         queryClient.invalidateQueries({ queryKey: ['project-stats', projectId] }),
+        queryClient.invalidateQueries({ queryKey: ['project-insights', projectId] }),
       ])
     },
   })
@@ -101,6 +111,7 @@ export function ProjectDetailPage() {
         queryClient.invalidateQueries({ queryKey: ['tasks', projectId] }),
         queryClient.invalidateQueries({ queryKey: ['project', projectId] }),
         queryClient.invalidateQueries({ queryKey: ['project-stats', projectId] }),
+        queryClient.invalidateQueries({ queryKey: ['project-insights', projectId] }),
       ])
     },
   })
@@ -120,6 +131,7 @@ export function ProjectDetailPage() {
 
   const assigneeOptions = statsQuery.data?.by_assignee ?? []
   const isOwner = projectQuery.data?.owner_id === user?.id
+  const throughputMax = Math.max(...(insightsQuery.data?.throughput.map((point) => point.completed) ?? [1]))
 
   return (
     <div className="space-y-6">
@@ -209,191 +221,229 @@ export function ProjectDetailPage() {
           </section>
 
           <section className="rounded-[28px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-lg shadow-slate-950/5">
-            <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+            <div className="mb-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div>
-                <h2 className="font-display text-2xl font-semibold text-[var(--text-strong)]">Task board</h2>
+                <h2 className="font-display text-2xl font-semibold text-[var(--text-strong)]">Workspace views</h2>
                 <p className="text-sm text-[var(--text-muted)]">
-                  Status changes update optimistically and roll back on failure.
+                  Switch between the execution board and project insights derived from task lifecycle data.
                 </p>
               </div>
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                <label className="block">
-                  <span className="mb-2 block text-sm text-[var(--text-muted)]">Filter by status</span>
-                  <select
-                    className="input"
-                    value={filters.status}
-                    onChange={(event) =>
-                      setFilters((current) => ({ ...current, status: event.target.value, page: 1 }))
-                    }
-                  >
-                    <option value="">All statuses</option>
-                    {columns.map((column) => (
-                      <option key={column.id} value={column.id}>
-                        {column.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="block">
-                  <span className="mb-2 block text-sm text-[var(--text-muted)]">Filter by assignee</span>
-                  <select
-                    className="input"
-                    value={filters.assignee}
-                    onChange={(event) =>
-                      setFilters((current) => ({ ...current, assignee: event.target.value, page: 1 }))
-                    }
-                  >
-                    <option value="">All assignees</option>
-                    {assigneeOptions
-                      .filter((item) => item.assignee_id)
-                      .map((item) => (
-                        <option key={item.assignee_id} value={item.assignee_id ?? ''}>
-                          {item.name}
-                        </option>
-                      ))}
-                  </select>
-                </label>
-                <div className="flex items-end gap-3">
-                  <button
-                    type="button"
-                    className="button-secondary"
-                    onClick={() => setFilters({ status: '', assignee: '', page: 1 })}
-                  >
-                    Clear filters
-                  </button>
-                </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  className={activeView === 'board' ? 'button-primary' : 'button-secondary'}
+                  onClick={() => setActiveView('board')}
+                >
+                  Board
+                </button>
+                <button
+                  type="button"
+                  className={activeView === 'insights' ? 'button-primary' : 'button-secondary'}
+                  onClick={() => setActiveView('insights')}
+                >
+                  Insights
+                </button>
               </div>
             </div>
 
-            {inlineError ? <SurfaceMessage message={inlineError} tone="error" /> : null}
-            {tasksQuery.isLoading ? <SurfaceMessage message="Loading tasks..." /> : null}
-            {tasksQuery.isError ? <SurfaceMessage message="Unable to load tasks." tone="error" /> : null}
-
-            {tasksQuery.data && tasksQuery.data.tasks.length === 0 ? (
-              <SurfaceMessage message="No tasks match the current filters." />
-            ) : null}
-
-            {tasksQuery.data?.tasks.length ? (
+            {activeView === 'board' ? (
               <>
-                <div className="mt-6 grid gap-4 xl:grid-cols-3">
-                  {groupedTasks.map((column) => (
-                    <div
-                      key={column.id}
-                      className="rounded-[24px] border border-[var(--border)] bg-[var(--panel)] p-4"
-                      onDragOver={(event) => event.preventDefault()}
-                      onDrop={() => {
-                        if (!draggingTaskId) return
-                        taskMutation.mutate({ taskId: draggingTaskId, payload: { status: column.id } })
-                        setDraggingTaskId(null)
-                      }}
-                    >
-                      <div className="mb-4 flex items-center justify-between">
-                        <div>
-                          <div className="font-display text-xl font-semibold text-[var(--text-strong)]">
+                <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+                  <div>
+                    <h2 className="font-display text-2xl font-semibold text-[var(--text-strong)]">Task board</h2>
+                    <p className="text-sm text-[var(--text-muted)]">
+                      Status changes update optimistically and roll back on failure.
+                    </p>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    <label className="block">
+                      <span className="mb-2 block text-sm text-[var(--text-muted)]">Filter by status</span>
+                      <select
+                        className="input"
+                        value={filters.status}
+                        onChange={(event) =>
+                          setFilters((current) => ({ ...current, status: event.target.value, page: 1 }))
+                        }
+                      >
+                        <option value="">All statuses</option>
+                        {columns.map((column) => (
+                          <option key={column.id} value={column.id}>
                             {column.label}
-                          </div>
-                          <div className="text-sm text-[var(--text-muted)]">{column.tasks.length} tasks</div>
-                        </div>
-                        <span className="rounded-full bg-[var(--accent-soft)] px-3 py-1 text-sm text-[var(--text-strong)]">
-                          {statsQuery.data?.by_status[column.id] ?? column.tasks.length}
-                        </span>
-                      </div>
-
-                      <div className="space-y-3">
-                        {column.tasks.length ? (
-                          column.tasks.map((task) => (
-                            <article
-                              key={task.id}
-                              draggable
-                              onDragStart={() => setDraggingTaskId(task.id)}
-                              className="rounded-[22px] border border-[var(--border)] bg-[var(--surface)] p-4 shadow-lg shadow-slate-950/5"
-                            >
-                              <div className="flex items-start justify-between gap-3">
-                                <div>
-                                  <h3 className="font-medium text-[var(--text-strong)]">{task.title}</h3>
-                                  <p className="mt-2 text-sm leading-6 text-[var(--text-muted)]">
-                                    {task.description || 'No description'}
-                                  </p>
-                                </div>
-                                <span className="priority-badge">{task.priority}</span>
-                              </div>
-
-                              <div className="mt-4 grid gap-3 text-sm text-[var(--text-muted)]">
-                                <div>Due: {task.due_date ?? 'No due date'}</div>
-                                <div>Assignee: {lookupAssigneeName(assigneeOptions, task.assignee_id)}</div>
-                              </div>
-
-                              <div className="mt-4 flex flex-wrap gap-2">
-                                <select
-                                  className="input !min-h-10 !w-auto !rounded-full !px-3 !py-2 !text-sm"
-                                  value={task.status}
-                                  onChange={(event) =>
-                                    taskMutation.mutate({
-                                      taskId: task.id,
-                                      payload: { status: event.target.value },
-                                    })
-                                  }
-                                >
-                                  {columns.map((option) => (
-                                    <option key={option.id} value={option.id}>
-                                      {option.label}
-                                    </option>
-                                  ))}
-                                </select>
-                                {isOwner ? (
-                                  <button
-                                    type="button"
-                                    className="button-secondary"
-                                    onClick={() => setModalState({ mode: 'edit', task })}
-                                  >
-                                    Edit
-                                  </button>
-                                ) : null}
-                                {(isOwner || task.created_by === user?.id) ? (
-                                  <button
-                                    type="button"
-                                    className="button-secondary"
-                                    onClick={() => deleteTask.mutate(task.id)}
-                                  >
-                                    Delete
-                                  </button>
-                                ) : null}
-                              </div>
-                            </article>
-                          ))
-                        ) : (
-                          <div className="rounded-[20px] border border-dashed border-[var(--border)] px-4 py-8 text-center text-sm text-[var(--text-muted)]">
-                            No tasks in this column.
-                          </div>
-                        )}
-                      </div>
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="block">
+                      <span className="mb-2 block text-sm text-[var(--text-muted)]">Filter by assignee</span>
+                      <select
+                        className="input"
+                        value={filters.assignee}
+                        onChange={(event) =>
+                          setFilters((current) => ({ ...current, assignee: event.target.value, page: 1 }))
+                        }
+                      >
+                        <option value="">All assignees</option>
+                        {assigneeOptions
+                          .filter((item) => item.assignee_id)
+                          .map((item) => (
+                            <option key={item.assignee_id} value={item.assignee_id ?? ''}>
+                              {item.name}
+                            </option>
+                          ))}
+                      </select>
+                    </label>
+                    <div className="flex items-end gap-3">
+                      <button
+                        type="button"
+                        className="button-secondary"
+                        onClick={() => setFilters({ status: '', assignee: '', page: 1 })}
+                      >
+                        Clear filters
+                      </button>
                     </div>
-                  ))}
+                  </div>
                 </div>
 
-                <div className="mt-5 flex items-center justify-end gap-3">
-                  <button
-                    type="button"
-                    className="button-secondary"
-                    disabled={filters.page === 1}
-                    onClick={() =>
-                      setFilters((current) => ({ ...current, page: Math.max(1, current.page - 1) }))
-                    }
-                  >
-                    Previous
-                  </button>
-                  <span className="text-sm text-[var(--text-muted)]">Page {filters.page}</span>
-                  <button
-                    type="button"
-                    className="button-secondary"
-                    disabled={(tasksQuery.data.meta.page * tasksQuery.data.meta.limit) >= tasksQuery.data.meta.total}
-                    onClick={() => setFilters((current) => ({ ...current, page: current.page + 1 }))}
-                  >
-                    Next
-                  </button>
-                </div>
+                {inlineError ? <SurfaceMessage message={inlineError} tone="error" /> : null}
+                {tasksQuery.isLoading ? <SurfaceMessage message="Loading tasks..." /> : null}
+                {tasksQuery.isError ? <SurfaceMessage message="Unable to load tasks." tone="error" /> : null}
+
+                {tasksQuery.data && tasksQuery.data.tasks.length === 0 ? (
+                  <SurfaceMessage message="No tasks match the current filters." />
+                ) : null}
+
+                {tasksQuery.data?.tasks.length ? (
+                  <>
+                    <div className="mt-6 grid gap-4 xl:grid-cols-3">
+                      {groupedTasks.map((column) => (
+                        <div
+                          key={column.id}
+                          className="rounded-[24px] border border-[var(--border)] bg-[var(--panel)] p-4"
+                          onDragOver={(event) => event.preventDefault()}
+                          onDrop={() => {
+                            if (!draggingTaskId) return
+                            taskMutation.mutate({ taskId: draggingTaskId, payload: { status: column.id } })
+                            setDraggingTaskId(null)
+                          }}
+                        >
+                          <div className="mb-4 flex items-center justify-between">
+                            <div>
+                              <div className="font-display text-xl font-semibold text-[var(--text-strong)]">
+                                {column.label}
+                              </div>
+                              <div className="text-sm text-[var(--text-muted)]">{column.tasks.length} tasks</div>
+                            </div>
+                            <span className="rounded-full bg-[var(--accent-soft)] px-3 py-1 text-sm text-[var(--text-strong)]">
+                              {statsQuery.data?.by_status[column.id] ?? column.tasks.length}
+                            </span>
+                          </div>
+
+                          <div className="space-y-3">
+                            {column.tasks.length ? (
+                              column.tasks.map((task) => (
+                                <article
+                                  key={task.id}
+                                  draggable
+                                  onDragStart={() => setDraggingTaskId(task.id)}
+                                  className="rounded-[22px] border border-[var(--border)] bg-[var(--surface)] p-4 shadow-lg shadow-slate-950/5"
+                                >
+                                  <div className="flex items-start justify-between gap-3">
+                                    <div>
+                                      <h3 className="font-medium text-[var(--text-strong)]">{task.title}</h3>
+                                      <p className="mt-2 text-sm leading-6 text-[var(--text-muted)]">
+                                        {task.description || 'No description'}
+                                      </p>
+                                    </div>
+                                    <span className="priority-badge">{task.priority}</span>
+                                  </div>
+
+                                  <div className="mt-4 grid gap-3 text-sm text-[var(--text-muted)]">
+                                    <div>Due: {task.due_date ?? 'No due date'}</div>
+                                    <div>Assignee: {lookupAssigneeName(assigneeOptions, task.assignee_id)}</div>
+                                  </div>
+
+                                  <div className="mt-4 flex flex-wrap gap-2">
+                                    <select
+                                      className="input !min-h-10 !w-auto !rounded-full !px-3 !py-2 !text-sm"
+                                      value={task.status}
+                                      onChange={(event) =>
+                                        taskMutation.mutate({
+                                          taskId: task.id,
+                                          payload: { status: event.target.value },
+                                        })
+                                      }
+                                    >
+                                      {columns.map((option) => (
+                                        <option key={option.id} value={option.id}>
+                                          {option.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    {isOwner ? (
+                                      <button
+                                        type="button"
+                                        className="button-secondary"
+                                        onClick={() => setModalState({ mode: 'edit', task })}
+                                      >
+                                        Edit
+                                      </button>
+                                    ) : null}
+                                    {(isOwner || task.created_by === user?.id) ? (
+                                      <button
+                                        type="button"
+                                        className="button-secondary"
+                                        onClick={() => deleteTask.mutate(task.id)}
+                                      >
+                                        Delete
+                                      </button>
+                                    ) : null}
+                                  </div>
+                                </article>
+                              ))
+                            ) : (
+                              <div className="rounded-[20px] border border-dashed border-[var(--border)] px-4 py-8 text-center text-sm text-[var(--text-muted)]">
+                                No tasks in this column.
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="mt-5 flex items-center justify-end gap-3">
+                      <button
+                        type="button"
+                        className="button-secondary"
+                        disabled={filters.page === 1}
+                        onClick={() =>
+                          setFilters((current) => ({ ...current, page: Math.max(1, current.page - 1) }))
+                        }
+                      >
+                        Previous
+                      </button>
+                      <span className="text-sm text-[var(--text-muted)]">Page {filters.page}</span>
+                      <button
+                        type="button"
+                        className="button-secondary"
+                        disabled={(tasksQuery.data.meta.page * tasksQuery.data.meta.limit) >= tasksQuery.data.meta.total}
+                        onClick={() => setFilters((current) => ({ ...current, page: current.page + 1 }))}
+                      >
+                        Next
+                      </button>
+                    </div>
+                  </>
+                ) : null}
               </>
-            ) : null}
+            ) : (
+              <InsightsPanel
+                insights={insightsQuery.data}
+                isLoading={insightsQuery.isLoading}
+                isError={insightsQuery.isError}
+                window={insightsWindow}
+                throughputMax={throughputMax}
+                onWindowChange={setInsightsWindow}
+              />
+            )}
           </section>
         </>
       ) : null}
@@ -440,6 +490,213 @@ function SurfaceMessage({
       {message}
     </div>
   )
+}
+
+function InsightsPanel({
+  insights,
+  isLoading,
+  isError,
+  window,
+  throughputMax,
+  onWindowChange,
+}: {
+  insights: ProjectInsights | undefined
+  isLoading: boolean
+  isError: boolean
+  window: '7d' | '30d' | '90d'
+  throughputMax: number
+  onWindowChange: (next: '7d' | '30d' | '90d') => void
+}) {
+  if (isLoading) {
+    return <SurfaceMessage message="Loading project insights..." />
+  }
+
+  if (isError) {
+    return <SurfaceMessage message="Unable to load project insights." tone="error" />
+  }
+
+  if (!insights) {
+    return <SurfaceMessage message="No insight data available yet." />
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+        <div>
+          <h2 className="font-display text-2xl font-semibold text-[var(--text-strong)]">Project insights</h2>
+          <p className="text-sm text-[var(--text-muted)]">
+            Throughput, workload, and recent activity powered by task lifecycle events.
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {(['7d', '30d', '90d'] as const).map((option) => (
+            <button
+              key={option}
+              type="button"
+              className={window === option ? 'button-primary' : 'button-secondary'}
+              onClick={() => onWindowChange(option)}
+            >
+              {option}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+        <InsightCard label="Total tasks" value={String(insights.summary.total_tasks)} />
+        <InsightCard label="Overdue tasks" value={String(insights.summary.overdue_tasks)} />
+        <InsightCard label="Completed" value={String(insights.summary.completed_in_window)} note={`in ${window}`} />
+        <InsightCard
+          label="Avg cycle time"
+          value={`${insights.summary.average_cycle_time_days.toFixed(1)}d`}
+        />
+      </div>
+
+      <div className="grid gap-4 xl:grid-cols-[0.85fr_1.15fr]">
+        <div className="rounded-[24px] border border-[var(--border)] bg-[var(--panel)] p-5">
+          <div className="mb-4 flex items-center justify-between">
+            <h3 className="font-display text-xl font-semibold text-[var(--text-strong)]">Distribution</h3>
+            <span className="text-sm text-[var(--text-muted)]">Current snapshot</span>
+          </div>
+          <div className="space-y-3">
+            {Object.entries(insights.by_status).map(([status, count]) => (
+              <MetricRow key={status} label={humanizeToken(status)} value={count} />
+            ))}
+          </div>
+          <div className="mt-5 border-t border-[var(--border)] pt-4">
+            <div className="mb-3 text-sm font-medium text-[var(--text-strong)]">Priority mix</div>
+            <div className="space-y-3">
+              {Object.entries(insights.by_priority).map(([priority, count]) => (
+                <MetricRow key={priority} label={humanizeToken(priority)} value={count} />
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="rounded-[24px] border border-[var(--border)] bg-[var(--panel)] p-5">
+          <div className="mb-4 flex items-center justify-between">
+            <h3 className="font-display text-xl font-semibold text-[var(--text-strong)]">Completion trend</h3>
+            <span className="text-sm text-[var(--text-muted)]">Tasks completed per day</span>
+          </div>
+          {insights.throughput.length ? (
+            <div className="space-y-3">
+              {insights.throughput.map((point) => (
+                <div key={point.date} className="grid grid-cols-[96px_1fr_40px] items-center gap-3">
+                  <span className="text-sm text-[var(--text-muted)]">{point.date}</span>
+                  <div className="h-3 overflow-hidden rounded-full bg-white/5">
+                    <div
+                      className="h-full rounded-full bg-[var(--accent)]"
+                      style={{ width: `${Math.max((point.completed / throughputMax) * 100, 8)}%` }}
+                    />
+                  </div>
+                  <span className="text-sm text-[var(--text-strong)]">{point.completed}</span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <SurfaceMessage message="No completed tasks in the selected window yet." />
+          )}
+        </div>
+      </div>
+
+      <div className="grid gap-4 xl:grid-cols-[0.9fr_1.1fr]">
+        <div className="rounded-[24px] border border-[var(--border)] bg-[var(--panel)] p-5">
+          <div className="mb-4 flex items-center justify-between">
+            <h3 className="font-display text-xl font-semibold text-[var(--text-strong)]">Assignee workload</h3>
+            <span className="text-sm text-[var(--text-muted)]">Open distribution and overdue load</span>
+          </div>
+          <div className="space-y-3">
+            {insights.workload_by_assignee.length ? (
+              insights.workload_by_assignee.map((item) => (
+                <div
+                  key={`${item.assignee_id ?? 'unassigned'}-${item.name}`}
+                  className="rounded-[20px] bg-[var(--surface)] px-4 py-4"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-[var(--text-strong)]">{item.name}</span>
+                    <span className="text-sm text-[var(--text-muted)]">{item.total} tasks</span>
+                  </div>
+                  <div className="mt-2 text-sm text-[var(--text-muted)]">Overdue: {item.overdue}</div>
+                </div>
+              ))
+            ) : (
+              <SurfaceMessage message="No assignee workload data yet." />
+            )}
+          </div>
+        </div>
+
+        <div className="rounded-[24px] border border-[var(--border)] bg-[var(--panel)] p-5">
+          <div className="mb-4 flex items-center justify-between">
+            <h3 className="font-display text-xl font-semibold text-[var(--text-strong)]">Recent activity</h3>
+            <span className="text-sm text-[var(--text-muted)]">Latest task events</span>
+          </div>
+          <div className="space-y-3">
+            {insights.recent_activity.length ? (
+              insights.recent_activity.map((item) => (
+                <div key={item.id} className="rounded-[20px] bg-[var(--surface)] px-4 py-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <div className="font-medium text-[var(--text-strong)]">{item.task_title}</div>
+                      <div className="mt-1 text-sm text-[var(--text-muted)]">
+                        {describeActivity(item.event_type, item.from_status, item.to_status)}
+                      </div>
+                    </div>
+                    <div className="text-right text-xs text-[var(--text-muted)]">
+                      <div>{item.actor_name}</div>
+                      <div>{new Date(item.occurred_at).toLocaleString()}</div>
+                    </div>
+                  </div>
+                </div>
+              ))
+            ) : (
+              <SurfaceMessage message="No recent activity in this window." />
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function InsightCard({ label, value, note }: { label: string; value: string; note?: string }) {
+  return (
+    <div className="rounded-[22px] border border-[var(--border)] bg-[var(--panel)] px-4 py-4">
+      <div className="text-sm text-[var(--text-muted)]">{label}</div>
+      <div className="mt-2 font-display text-3xl text-[var(--text-strong)]">{value}</div>
+      {note ? <div className="mt-1 text-xs text-[var(--text-muted)]">{note}</div> : null}
+    </div>
+  )
+}
+
+function MetricRow({ label, value }: { label: string; value: number }) {
+  return (
+    <div className="flex items-center justify-between rounded-[18px] bg-[var(--surface)] px-4 py-3 text-sm">
+      <span className="text-[var(--text-strong)]">{label}</span>
+      <span className="text-[var(--text-muted)]">{value}</span>
+    </div>
+  )
+}
+
+function describeActivity(eventType: string, fromStatus: string | null, toStatus: string | null) {
+  switch (eventType) {
+    case 'task_created':
+      return `Created with status ${humanizeToken(toStatus ?? 'todo')}`
+    case 'task_status_changed':
+      return `Moved from ${humanizeToken(fromStatus ?? 'todo')} to ${humanizeToken(toStatus ?? 'todo')}`
+    case 'task_assignee_changed':
+      return 'Assignee changed'
+    case 'task_deleted':
+      return 'Task deleted'
+    default:
+      return 'Task updated'
+  }
+}
+
+function humanizeToken(value: string) {
+  return value
+    .split('_')
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ')
 }
 
 function lookupAssigneeName(

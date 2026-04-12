@@ -47,3 +47,35 @@ export type ProjectStats = {
     count: number
   }>
 }
+
+export type ProjectInsights = {
+  summary: {
+    total_tasks: number
+    overdue_tasks: number
+    completed_in_window: number
+    average_cycle_time_days: number
+  }
+  by_status: Record<string, number>
+  by_priority: Record<string, number>
+  workload_by_assignee: Array<{
+    assignee_id: string | null
+    name: string
+    total: number
+    overdue: number
+  }>
+  throughput: Array<{
+    date: string
+    completed: number
+  }>
+  recent_activity: Array<{
+    id: string
+    task_id: string | null
+    event_type: string
+    task_title: string
+    actor_id: string | null
+    actor_name: string
+    from_status: string | null
+    to_status: string | null
+    occurred_at: string
+  }>
+}

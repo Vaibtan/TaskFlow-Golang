@@ -2,6 +2,7 @@ package tasks
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -11,7 +12,9 @@ import (
 
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/auth"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/httpx"
+	platformmetrics "github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/metrics"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -28,7 +31,8 @@ var validPriorities = map[string]bool{
 }
 
 type Service struct {
-	db *pgxpool.Pool
+	db        *pgxpool.Pool
+	telemetry platformmetrics.DomainRecorder
 }
 
 type Task struct {
@@ -43,6 +47,7 @@ type Task struct {
 	DueDate     *string    `json:"due_date"`
 	CreatedAt   time.Time  `json:"created_at"`
 	UpdatedAt   time.Time  `json:"updated_at"`
+	CompletedAt *time.Time `json:"-"`
 }
 
 type Meta struct {
@@ -74,8 +79,12 @@ type UpdateRequest struct {
 	DueDate     *string `json:"due_date"`
 }
 
-func NewService(db *pgxpool.Pool) *Service {
-	return &Service{db: db}
+func NewService(db *pgxpool.Pool, telemetry platformmetrics.DomainRecorder) *Service {
+	if telemetry == nil {
+		telemetry = platformmetrics.NewNoopDomainRecorder()
+	}
+
+	return &Service{db: db, telemetry: telemetry}
 }
 
 func (s *Service) List(ctx context.Context, identity auth.Identity, projectID uuid.UUID, filters map[string]string, page, limit int) ([]Task, int, error) {
@@ -126,7 +135,11 @@ func (s *Service) List(ctx context.Context, identity auth.Identity, projectID uu
 	return tasks, total, rows.Err()
 }
 
-func (s *Service) Create(ctx context.Context, identity auth.Identity, projectID uuid.UUID, req CreateRequest) (Task, error) {
+func (s *Service) Create(ctx context.Context, identity auth.Identity, projectID uuid.UUID, req CreateRequest) (task Task, err error) {
+	defer func() {
+		s.telemetry.ObserveTaskMutation("create", platformmetrics.ResultLabel(err))
+	}()
+
 	if err := s.ensureProjectAccess(ctx, identity, projectID); err != nil {
 		return Task{}, err
 	}
@@ -138,21 +151,30 @@ func (s *Service) Create(ctx context.Context, identity auth.Identity, projectID 
 		return Task{}, err
 	}
 
-	task := Task{}
-	err := s.db.QueryRow(ctx, `
-		insert into tasks (title, description, status, priority, project_id, assignee_id, created_by, due_date)
-		values ($1, nullif($2, ''), $3, $4, $5, $6, $7, $8)
+	status := defaultStatus(req.Status)
+	completedAt := completedAtForStatusChange(nil, "", status)
+
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return Task{}, err
+	}
+	defer rollbackTx(ctx, tx, &err)
+
+	err = tx.QueryRow(ctx, `
+		insert into tasks (title, description, status, priority, project_id, assignee_id, created_by, due_date, completed_at)
+		values ($1, nullif($2, ''), $3, $4, $5, $6, $7, $8, $9)
 		returning id, title, coalesce(description, ''), status, priority, project_id, assignee_id, created_by,
 		          coalesce(to_char(due_date, 'YYYY-MM-DD'), ''), created_at, updated_at
 	`,
 		strings.TrimSpace(req.Title),
 		strings.TrimSpace(req.Description),
-		defaultStatus(req.Status),
+		status,
 		req.Priority,
 		projectID,
 		parseNullableUUID(req.AssigneeID),
 		identity.UserID,
 		parseNullableDate(req.DueDate),
+		completedAt,
 	).Scan(
 		&task.ID,
 		&task.Title,
@@ -166,14 +188,38 @@ func (s *Service) Create(ctx context.Context, identity auth.Identity, projectID 
 		&task.CreatedAt,
 		&task.UpdatedAt,
 	)
+	if err != nil {
+		return Task{}, err
+	}
+
+	if err = insertTaskEvent(ctx, tx, taskEvent{
+		TaskID:       &task.ID,
+		ProjectID:    projectID,
+		ActorID:      &identity.UserID,
+		EventType:    "task_created",
+		ToStatus:     &task.Status,
+		ToAssigneeID: task.AssigneeID,
+		TaskTitle:    task.Title,
+		OccurredAt:   task.CreatedAt,
+	}); err != nil {
+		return Task{}, err
+	}
+
+	err = tx.Commit(ctx)
 	return normalizeTask(task), err
 }
 
-func (s *Service) Update(ctx context.Context, identity auth.Identity, taskID uuid.UUID, req UpdateRequest) (Task, error) {
+func (s *Service) Update(ctx context.Context, identity auth.Identity, taskID uuid.UUID, req UpdateRequest) (task Task, err error) {
+	defer func() {
+		s.telemetry.ObserveTaskMutation("update", platformmetrics.ResultLabel(err))
+	}()
+
 	task, ownerID, err := s.loadTask(ctx, taskID)
 	if err != nil {
 		return Task{}, err
 	}
+	previousStatus := task.Status
+	previousAssigneeID := task.AssigneeID
 
 	isOwner := ownerID == identity.UserID
 	isAssignee := task.AssigneeID != nil && *task.AssigneeID == identity.UserID
@@ -214,7 +260,22 @@ func (s *Service) Update(ctx context.Context, identity auth.Identity, taskID uui
 		dueDate = req.DueDate
 	}
 
-	err = s.db.QueryRow(ctx, `
+	normalizedDueDate := normalizeOptionalString(dueDate)
+	statusChanged := previousStatus != status
+	assigneeChanged := !sameOptionalUUID(task.AssigneeID, assigneeID)
+	detailsChanged := title != task.Title ||
+		description != task.Description ||
+		priority != task.Priority ||
+		!sameOptionalString(task.DueDate, normalizedDueDate)
+	completedAt := completedAtForStatusChange(task.CompletedAt, previousStatus, status)
+
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return Task{}, err
+	}
+	defer rollbackTx(ctx, tx, &err)
+
+	err = tx.QueryRow(ctx, `
 		update tasks
 		set title = $2,
 		    description = nullif($3, ''),
@@ -222,11 +283,12 @@ func (s *Service) Update(ctx context.Context, identity auth.Identity, taskID uui
 		    priority = $5,
 		    assignee_id = $6,
 		    due_date = $7,
+		    completed_at = $8,
 		    updated_at = now()
 		where id = $1
 		returning id, title, coalesce(description, ''), status, priority, project_id, assignee_id, created_by,
 		          coalesce(to_char(due_date, 'YYYY-MM-DD'), ''), created_at, updated_at
-	`, taskID, title, description, status, priority, assigneeID, parseNullableDate(dueDate)).
+	`, taskID, title, description, status, priority, assigneeID, parseNullableDate(normalizedDueDate), completedAt).
 		Scan(
 			&task.ID,
 			&task.Title,
@@ -240,10 +302,60 @@ func (s *Service) Update(ctx context.Context, identity auth.Identity, taskID uui
 			&task.CreatedAt,
 			&task.UpdatedAt,
 		)
-	return normalizeTask(task), err
+	if err != nil {
+		return Task{}, err
+	}
+
+	task = normalizeTask(task)
+	if statusChanged {
+		s.telemetry.ObserveTaskStatusTransition(previousStatus, task.Status)
+		if err = insertTaskEvent(ctx, tx, taskEvent{
+			TaskID:     &task.ID,
+			ProjectID:  task.ProjectID,
+			ActorID:    &identity.UserID,
+			EventType:  "task_status_changed",
+			FromStatus: &previousStatus,
+			ToStatus:   &task.Status,
+			TaskTitle:  task.Title,
+		}); err != nil {
+			return Task{}, err
+		}
+	}
+
+	if assigneeChanged {
+		if err = insertTaskEvent(ctx, tx, taskEvent{
+			TaskID:         &task.ID,
+			ProjectID:      task.ProjectID,
+			ActorID:        &identity.UserID,
+			EventType:      "task_assignee_changed",
+			FromAssigneeID: previousAssigneeID,
+			ToAssigneeID:   task.AssigneeID,
+			TaskTitle:      task.Title,
+		}); err != nil {
+			return Task{}, err
+		}
+	}
+	if detailsChanged {
+		if err = insertTaskEvent(ctx, tx, taskEvent{
+			TaskID:    &task.ID,
+			ProjectID: task.ProjectID,
+			ActorID:   &identity.UserID,
+			EventType: "task_updated",
+			TaskTitle: task.Title,
+		}); err != nil {
+			return Task{}, err
+		}
+	}
+
+	err = tx.Commit(ctx)
+	return task, err
 }
 
-func (s *Service) Delete(ctx context.Context, identity auth.Identity, taskID uuid.UUID) error {
+func (s *Service) Delete(ctx context.Context, identity auth.Identity, taskID uuid.UUID) (err error) {
+	defer func() {
+		s.telemetry.ObserveTaskMutation("delete", platformmetrics.ResultLabel(err))
+	}()
+
 	task, ownerID, err := s.loadTask(ctx, taskID)
 	if err != nil {
 		return err
@@ -253,14 +365,33 @@ func (s *Service) Delete(ctx context.Context, identity auth.Identity, taskID uui
 		return httpx.ForbiddenError()
 	}
 
-	commandTag, err := s.db.Exec(ctx, `delete from tasks where id = $1`, taskID)
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer rollbackTx(ctx, tx, &err)
+
+	if err = insertTaskEvent(ctx, tx, taskEvent{
+		TaskID:         &task.ID,
+		ProjectID:      task.ProjectID,
+		ActorID:        &identity.UserID,
+		EventType:      "task_deleted",
+		FromStatus:     &task.Status,
+		FromAssigneeID: task.AssigneeID,
+		TaskTitle:      task.Title,
+	}); err != nil {
+		return err
+	}
+
+	commandTag, err := tx.Exec(ctx, `delete from tasks where id = $1`, taskID)
 	if err != nil {
 		return err
 	}
 	if commandTag.RowsAffected() == 0 {
 		return httpx.NotFoundError()
 	}
-	return nil
+	err = tx.Commit(ctx)
+	return err
 }
 
 func (s *Service) ensureProjectAccess(ctx context.Context, identity auth.Identity, projectID uuid.UUID) error {
@@ -299,7 +430,7 @@ func (s *Service) loadTask(ctx context.Context, taskID uuid.UUID) (Task, uuid.UU
 	)
 	err := s.db.QueryRow(ctx, `
 		select t.id, t.title, coalesce(t.description, ''), t.status, t.priority, t.project_id, t.assignee_id, t.created_by,
-		       coalesce(to_char(t.due_date, 'YYYY-MM-DD'), ''), t.created_at, t.updated_at, p.owner_id
+		       coalesce(to_char(t.due_date, 'YYYY-MM-DD'), ''), t.created_at, t.updated_at, t.completed_at, p.owner_id
 		from tasks t
 		join projects p on p.id = t.project_id
 		where t.id = $1
@@ -315,6 +446,7 @@ func (s *Service) loadTask(ctx context.Context, taskID uuid.UUID) (Task, uuid.UU
 		&task.DueDate,
 		&task.CreatedAt,
 		&task.UpdatedAt,
+		&task.CompletedAt,
 		&ownerID,
 	)
 	if err != nil {
@@ -447,4 +579,113 @@ func parseNullableDate(raw *string) any {
 		return nil
 	}
 	return *raw
+}
+
+type taskEvent struct {
+	TaskID         *uuid.UUID
+	ProjectID      uuid.UUID
+	ActorID        *uuid.UUID
+	EventType      string
+	FromStatus     *string
+	ToStatus       *string
+	FromAssigneeID *uuid.UUID
+	ToAssigneeID   *uuid.UUID
+	TaskTitle      string
+	OccurredAt     time.Time
+}
+
+type dbExecutor interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+}
+
+func rollbackTx(ctx context.Context, tx pgx.Tx, err *error) {
+	if *err != nil {
+		_ = tx.Rollback(ctx)
+	}
+}
+
+func insertTaskEvent(ctx context.Context, db dbExecutor, event taskEvent) error {
+	metadata, err := json.Marshal(map[string]any{
+		"task_title": event.TaskTitle,
+	})
+	if err != nil {
+		return err
+	}
+
+	occurredAt := event.OccurredAt
+	if occurredAt.IsZero() {
+		occurredAt = time.Now().UTC()
+	}
+
+	_, err = db.Exec(ctx, `
+		insert into task_events (
+			task_id,
+			project_id,
+			actor_id,
+			event_type,
+			from_status,
+			to_status,
+			from_assignee_id,
+			to_assignee_id,
+			metadata,
+			occurred_at
+		)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+	`,
+		event.TaskID,
+		event.ProjectID,
+		event.ActorID,
+		event.EventType,
+		event.FromStatus,
+		event.ToStatus,
+		event.FromAssigneeID,
+		event.ToAssigneeID,
+		metadata,
+		occurredAt,
+	)
+	return err
+}
+
+func completedAtForStatusChange(current *time.Time, previousStatus, nextStatus string) any {
+	switch {
+	case nextStatus == "done" && previousStatus != "done":
+		return time.Now().UTC()
+	case previousStatus == "done" && nextStatus != "done":
+		return nil
+	case current != nil:
+		return *current
+	default:
+		return nil
+	}
+}
+
+func sameOptionalUUID(left, right *uuid.UUID) bool {
+	switch {
+	case left == nil && right == nil:
+		return true
+	case left == nil || right == nil:
+		return false
+	default:
+		return *left == *right
+	}
+}
+
+func sameOptionalString(left, right *string) bool {
+	switch {
+	case left == nil && right == nil:
+		return true
+	case left == nil || right == nil:
+		return false
+	default:
+		return *left == *right
+	}
+}
+
+func normalizeOptionalString(value *string) *string {
+	if value == nil || *value == "" {
+		return nil
+	}
+
+	normalized := *value
+	return &normalized
 }

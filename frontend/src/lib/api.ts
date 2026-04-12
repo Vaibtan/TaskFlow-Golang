@@ -1,4 +1,4 @@
-import type { Project, ProjectDetail, ProjectStats, Task, User } from './types'
+import type { Project, ProjectDetail, ProjectInsights, ProjectStats, Task, User } from './types'
 
 export class ApiError extends Error {
   status: number
@@ -109,6 +109,11 @@ export const api = {
   },
   getProjectStats(token: string, projectId: string) {
     return request<ProjectStats>(`/projects/${projectId}/stats`, { token })
+  },
+  getProjectInsights(token: string, projectId: string, window = '30d') {
+    return request<ProjectInsights>(`/projects/${projectId}/insights?window=${encodeURIComponent(window)}`, {
+      token,
+    })
   },
   searchUsers(token: string, query: string) {
     return request<{ users: User[] }>(`/users?query=${encodeURIComponent(query)}`, { token })
