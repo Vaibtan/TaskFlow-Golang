@@ -5,12 +5,12 @@ TaskFlow is a full-stack task management system built for the take-home assignme
 ## 1. Overview
 
 - **Backend**: Go modular monolith, `chi`, `pgx`, `golang-migrate`, `slog`, Prometheus instrumentation
-- **Frontend**: React + TypeScript, React Router, TanStack Query, React Hook Form, Zod, custom Tailwind-based UI primitives
+- **Frontend**: React + TypeScript, React Router, TanStack Query, React Hook Form, Zod, and a custom component system built with Tailwind-based UI primitives
 - **Database**: PostgreSQL, run through Docker only
 - **Monitoring**: Prometheus + Grafana for operational telemetry, plus an in-app project insights dashboard
 - **Runtime**: Docker Compose brings up PostgreSQL, API, frontend, Prometheus, and Grafana
 
-## 2. Implemented Components
+## Implemented Components
 
 ### Backend
 
@@ -40,7 +40,7 @@ TaskFlow is a full-stack task management system built for the take-home assignme
 - **Grafana dashboard**: preprovisioned operational dashboard for local review and debugging
 - **Docker stack**: PostgreSQL, API, frontend, Prometheus, and Grafana
 
-## 3. System Design Diagram
+## System Design Diagram
 
 ```mermaid
 flowchart LR
@@ -82,7 +82,7 @@ flowchart LR
     FE -->|Insights API| API
 ```
 
-## 4. Architecture Decisions
+## 2. Architecture Decisions
 
 - I kept the backend as a modular monolith instead of over-engineering it into multiple services. That keeps the system easier to reason about while still allowing clear domain boundaries across auth, projects, tasks, users, and platform concerns.
 - PostgreSQL is managed only through Docker so the project stays reproducible and reviewers do not need a host database install.
@@ -97,7 +97,7 @@ flowchart LR
 - The backend records task lifecycle events and completion timestamps so throughput, recent activity, workload, and cycle-time reporting are based on durable domain data rather than guessed from `updated_at`.
 - Real-time updates are intentionally left out of the first implementation even though the design can accommodate them later. The priority here was correctness, reviewability, and a strong Docker path.
 
-## 5. Prerequisites
+## 3. Running Locally
 
 - Docker Desktop or Docker Engine with Docker Compose
 - Optional for backend-only local development: Go `1.24.13`
@@ -105,7 +105,7 @@ flowchart LR
 
 PostgreSQL is supported through Docker only. There is no host-installed database workflow for this repo.
 
-## 6. Environment Setup
+### Environment Setup
 
 Clone the repo:
 
@@ -145,7 +145,7 @@ The `.env.example` file is the source of truth. The important variables are:
 | `SEED_USER_EMAIL` | Demo user login email |
 | `SEED_USER_PASSWORD` | Demo user login password |
 
-## 7. Supported Local Run Modes
+### Supported Local Run Modes
 
 ### Option A: Full stack with Docker Compose
 
@@ -229,7 +229,7 @@ Notes:
 - The frontend is not currently wired for standalone `npm run dev`. The production frontend talks to the backend through the Nginx `/api` proxy inside Docker.
 - If you want to use the frontend UI, use the full Docker Compose workflow above.
 
-## 8. End-to-End Verification
+### End-to-End Verification
 
 After `docker compose up --build -d`, verify the full system:
 
@@ -258,7 +258,7 @@ Check the product:
 - Create or move a task
 - Switch to the `Insights` view and confirm throughput, workload, and activity are visible
 
-## 9. Migrations and Seeding
+## 4. Running Migrations
 
 Migrations run automatically when the API starts.
 
@@ -271,7 +271,7 @@ docker compose down -v
 docker compose up --build -d
 ```
 
-## 10. Test Credentials
+## 5. Test Credentials
 
 ```text
 Email:    test@example.com
@@ -280,7 +280,7 @@ Password: password123
 
 These credentials are seeded automatically on startup.
 
-## 11. API Reference
+## 6. API Reference
 
 ### Auth
 
@@ -308,6 +308,15 @@ Example auth response:
     "email": "jane@example.com",
     "created_at": "2026-04-11T00:00:00Z"
   }
+}
+```
+
+Example login request:
+
+```json
+{
+  "email": "jane@example.com",
+  "password": "password123"
 }
 ```
 
@@ -368,6 +377,33 @@ Example project detail response:
 }
 ```
 
+Example update project request:
+
+```json
+{
+  "name": "Launch planning v2",
+  "description": "Refined scope and execution notes"
+}
+```
+
+Example update project response:
+
+```json
+{
+  "id": "uuid",
+  "name": "Launch planning v2",
+  "description": "Refined scope and execution notes",
+  "owner_id": "uuid",
+  "created_at": "2026-04-11T00:00:00Z"
+}
+```
+
+Example delete project response:
+
+```text
+204 No Content
+```
+
 Example stats response:
 
 ```json
@@ -394,7 +430,7 @@ Example insights response:
   "summary": {
     "total_tasks": 6,
     "overdue_tasks": 1,
-    "completed_last_7_days": 2,
+    "completed_in_window": 2,
     "average_cycle_time_days": 3.5
   },
   "by_status": {
@@ -438,6 +474,12 @@ Example insights response:
     }
   ]
 }
+```
+
+Example list tasks request:
+
+```text
+GET /projects/uuid/tasks?status=in_progress&assignee=uuid&page=1&limit=12
 ```
 
 ### Tasks
@@ -505,6 +547,42 @@ Example filtered task list response:
 }
 ```
 
+Example update task request:
+
+```json
+{
+  "title": "Validate API contract thoroughly",
+  "status": "done",
+  "priority": "high",
+  "assignee_id": "uuid",
+  "due_date": "2026-04-24"
+}
+```
+
+Example update task response:
+
+```json
+{
+  "id": "uuid",
+  "title": "Validate API contract thoroughly",
+  "description": "Review all task endpoints from the UI",
+  "status": "done",
+  "priority": "high",
+  "project_id": "uuid",
+  "assignee_id": "uuid",
+  "created_by": "uuid",
+  "due_date": "2026-04-24",
+  "created_at": "2026-04-11T00:00:00Z",
+  "updated_at": "2026-04-12T00:00:00Z"
+}
+```
+
+Example delete task response:
+
+```text
+204 No Content
+```
+
 ### Users
 
 - `GET /users?query=`
@@ -568,7 +646,16 @@ Not found:
 }
 ```
 
-## 12. Running Tests
+## 7. What I'd Do With More Time
+
+- Add a collaborator membership model instead of deriving collaboration from assigned work.
+- Add backend audit events for task mutations and ownership-sensitive actions.
+- Add real-time project updates over SSE for multi-user task boards.
+- Add more frontend tests around task board mutations, modal flows, and drag-and-drop behavior.
+- Add stronger backend integration test isolation with ephemeral per-test databases.
+- Add rate limiting and refresh-token support for a more production-complete auth story.
+
+## 8. Running Tests
 
 Frontend:
 
@@ -621,7 +708,7 @@ cd frontend && npm run build
 cd frontend && npm run lint
 ```
 
-## 13. Repository Layout
+## 9. Repository Layout
 
 ```text
 backend/                 Go API, migrations, seeds, Dockerfile
@@ -634,16 +721,7 @@ docker-compose.yml       Local orchestration for the full stack
 TASK.md                  Assignment requirements
 ```
 
-## 14. Saved Planning Docs
+## 10. Saved Planning Docs
 
 - PRD: [docs/taskflow-prd.md](docs/taskflow-prd.md)
 - Implementation plan: [plans/taskflow-implementation.md](plans/taskflow-implementation.md)
-
-## 15. What I'd Do With More Time
-
-- Add a collaborator membership model instead of deriving collaboration from assigned work.
-- Add backend audit events for task mutations and ownership-sensitive actions.
-- Add real-time project updates over SSE for multi-user task boards.
-- Add more frontend tests around task board mutations, modal flows, and drag-and-drop behavior.
-- Add stronger backend integration test isolation with ephemeral per-test databases.
-- Add rate limiting and refresh-token support for a more production-complete auth story.
