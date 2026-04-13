@@ -88,6 +88,9 @@ func NewService(db *pgxpool.Pool, telemetry platformmetrics.DomainRecorder) *Ser
 }
 
 func (s *Service) List(ctx context.Context, identity auth.Identity, projectID uuid.UUID, filters map[string]string, page, limit int) ([]Task, int, error) {
+	if fields := validateListFilters(filters); len(fields) > 0 {
+		return nil, 0, httpx.ValidationError(fields)
+	}
 	if err := s.ensureProjectAccess(ctx, identity, projectID); err != nil {
 		return nil, 0, err
 	}
@@ -116,7 +119,7 @@ func (s *Service) List(ctx context.Context, identity auth.Identity, projectID uu
 		select id, title, coalesce(description, ''), status, priority, project_id, assignee_id, created_by,
 		       coalesce(to_char(due_date, 'YYYY-MM-DD'), ''), created_at, updated_at
 		from tasks `+where+`
-		order by created_at desc
+		order by created_at desc, id desc
 		limit $`+strconv.Itoa(len(args)-1)+` offset $`+strconv.Itoa(len(args)), args...)
 	if err != nil {
 		return nil, 0, err
@@ -147,7 +150,7 @@ func (s *Service) Create(ctx context.Context, identity auth.Identity, projectID 
 	if fields := validateCreate(req); len(fields) > 0 {
 		return Task{}, httpx.ValidationError(fields)
 	}
-	if err := s.validateAssigneeExists(ctx, req.AssigneeID); err != nil {
+	if err := s.validateAssigneeExists(ctx, s.db, req.AssigneeID); err != nil {
 		return Task{}, err
 	}
 
@@ -214,7 +217,13 @@ func (s *Service) Update(ctx context.Context, identity auth.Identity, taskID uui
 		s.telemetry.ObserveTaskMutation("update", platformmetrics.ResultLabel(err))
 	}()
 
-	task, ownerID, err := s.loadTask(ctx, taskID)
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return Task{}, err
+	}
+	defer rollbackTx(ctx, tx, &err)
+
+	task, ownerID, err := s.loadTaskForUpdate(ctx, tx, taskID)
 	if err != nil {
 		return Task{}, err
 	}
@@ -230,7 +239,7 @@ func (s *Service) Update(ctx context.Context, identity auth.Identity, taskID uui
 	if fields := validateUpdate(req, isOwner); len(fields) > 0 {
 		return Task{}, httpx.ValidationError(fields)
 	}
-	if err := s.validateAssigneeExists(ctx, req.AssigneeID); err != nil {
+	if err := s.validateAssigneeExists(ctx, tx, req.AssigneeID); err != nil {
 		return Task{}, err
 	}
 
@@ -268,12 +277,6 @@ func (s *Service) Update(ctx context.Context, identity auth.Identity, taskID uui
 		priority != task.Priority ||
 		!sameOptionalString(task.DueDate, normalizedDueDate)
 	completedAt := completedAtForStatusChange(task.CompletedAt, previousStatus, status)
-
-	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return Task{}, err
-	}
-	defer rollbackTx(ctx, tx, &err)
 
 	err = tx.QueryRow(ctx, `
 		update tasks
@@ -423,41 +426,6 @@ func (s *Service) ensureProjectAccess(ctx context.Context, identity auth.Identit
 	return nil
 }
 
-func (s *Service) loadTask(ctx context.Context, taskID uuid.UUID) (Task, uuid.UUID, error) {
-	var (
-		task    Task
-		ownerID uuid.UUID
-	)
-	err := s.db.QueryRow(ctx, `
-		select t.id, t.title, coalesce(t.description, ''), t.status, t.priority, t.project_id, t.assignee_id, t.created_by,
-		       coalesce(to_char(t.due_date, 'YYYY-MM-DD'), ''), t.created_at, t.updated_at, t.completed_at, p.owner_id
-		from tasks t
-		join projects p on p.id = t.project_id
-		where t.id = $1
-	`, taskID).Scan(
-		&task.ID,
-		&task.Title,
-		&task.Description,
-		&task.Status,
-		&task.Priority,
-		&task.ProjectID,
-		&task.AssigneeID,
-		&task.CreatedBy,
-		&task.DueDate,
-		&task.CreatedAt,
-		&task.UpdatedAt,
-		&task.CompletedAt,
-		&ownerID,
-	)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return Task{}, uuid.Nil, httpx.NotFoundError()
-		}
-		return Task{}, uuid.Nil, err
-	}
-	return normalizeTask(task), ownerID, nil
-}
-
 func scanTask(scanner interface{ Scan(dest ...any) error }) (Task, error) {
 	var task Task
 	err := scanner.Scan(
@@ -509,6 +477,19 @@ func validateCreate(req CreateRequest) map[string]string {
 	return fields
 }
 
+func validateListFilters(filters map[string]string) map[string]string {
+	fields := make(map[string]string)
+	if status := strings.TrimSpace(filters["status"]); status != "" && !validStatuses[status] {
+		fields["status"] = "is invalid"
+	}
+	if assignee := strings.TrimSpace(filters["assignee"]); assignee != "" {
+		if _, err := uuid.Parse(assignee); err != nil {
+			fields["assignee"] = "is invalid"
+		}
+	}
+	return fields
+}
+
 func validateUpdate(req UpdateRequest, isOwner bool) map[string]string {
 	fields := make(map[string]string)
 	if req.Status != nil && !validStatuses[*req.Status] {
@@ -551,13 +532,17 @@ func defaultStatus(status *string) string {
 	return *status
 }
 
-func (s *Service) validateAssigneeExists(ctx context.Context, raw *string) error {
+type rowQueryer interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func (s *Service) validateAssigneeExists(ctx context.Context, db rowQueryer, raw *string) error {
 	if raw == nil || strings.TrimSpace(*raw) == "" {
 		return nil
 	}
 
 	var exists bool
-	if err := s.db.QueryRow(ctx, `select exists(select 1 from users where id = $1)`, strings.TrimSpace(*raw)).Scan(&exists); err != nil {
+	if err := db.QueryRow(ctx, `select exists(select 1 from users where id = $1)`, strings.TrimSpace(*raw)).Scan(&exists); err != nil {
 		return err
 	}
 	if !exists {
@@ -688,4 +673,52 @@ func normalizeOptionalString(value *string) *string {
 
 	normalized := *value
 	return &normalized
+}
+
+func (s *Service) loadTaskForUpdate(ctx context.Context, tx pgx.Tx, taskID uuid.UUID) (Task, uuid.UUID, error) {
+	return loadTaskFrom(ctx, tx, taskID, true)
+}
+
+func (s *Service) loadTask(ctx context.Context, taskID uuid.UUID) (Task, uuid.UUID, error) {
+	return loadTaskFrom(ctx, s.db, taskID, false)
+}
+
+func loadTaskFrom(ctx context.Context, db rowQueryer, taskID uuid.UUID, forUpdate bool) (Task, uuid.UUID, error) {
+	var (
+		task    Task
+		ownerID uuid.UUID
+	)
+
+	query := `
+		select t.id, t.title, coalesce(t.description, ''), t.status, t.priority, t.project_id, t.assignee_id, t.created_by,
+		       coalesce(to_char(t.due_date, 'YYYY-MM-DD'), ''), t.created_at, t.updated_at, t.completed_at, p.owner_id
+		from tasks t
+		join projects p on p.id = t.project_id
+		where t.id = $1`
+	if forUpdate {
+		query += ` for update of t`
+	}
+
+	err := db.QueryRow(ctx, query, taskID).Scan(
+		&task.ID,
+		&task.Title,
+		&task.Description,
+		&task.Status,
+		&task.Priority,
+		&task.ProjectID,
+		&task.AssigneeID,
+		&task.CreatedBy,
+		&task.DueDate,
+		&task.CreatedAt,
+		&task.UpdatedAt,
+		&task.CompletedAt,
+		&ownerID,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Task{}, uuid.Nil, httpx.NotFoundError()
+		}
+		return Task{}, uuid.Nil, err
+	}
+	return normalizeTask(task), ownerID, nil
 }

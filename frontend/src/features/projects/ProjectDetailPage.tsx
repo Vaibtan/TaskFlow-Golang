@@ -33,6 +33,7 @@ export function ProjectDetailPage() {
   const [inlineError, setInlineError] = useState<string | null>(null)
   const [activeView, setActiveView] = useState<'board' | 'insights'>('board')
   const [insightsWindow, setInsightsWindow] = useState<'7d' | '30d' | '90d'>('30d')
+  const useProjectDetailTasks = activeView === 'board' && !filters.status && !filters.assignee && filters.page === 1
 
   const projectQuery = useQuery({
     queryKey: ['project', projectId],
@@ -42,7 +43,7 @@ export function ProjectDetailPage() {
   const tasksQuery = useQuery({
     queryKey: ['tasks', projectId, filters],
     queryFn: () => api.listTasks(token!, projectId, filters),
-    enabled: Boolean(projectId),
+    enabled: Boolean(projectId) && activeView === 'board' && !useProjectDetailTasks,
   })
 
   const statsQuery = useQuery({
@@ -63,7 +64,9 @@ export function ProjectDetailPage() {
     onMutate: async ({ taskId, payload }) => {
       setInlineError(null)
       await queryClient.cancelQueries({ queryKey: ['tasks', projectId] })
+      await queryClient.cancelQueries({ queryKey: ['project', projectId] })
       const previous = queryClient.getQueriesData<TaskListData>({ queryKey: ['tasks', projectId] })
+      const previousProject = queryClient.getQueryData<{ tasks?: Task[] }>(['project', projectId])
 
       queryClient.setQueriesData<TaskListData>({ queryKey: ['tasks', projectId] }, (current) => {
         if (!current?.tasks) return current
@@ -75,10 +78,23 @@ export function ProjectDetailPage() {
         }
       })
 
-      return { previous }
+      queryClient.setQueryData<{ tasks?: Task[] }>(['project', projectId], (current) => {
+        if (!current?.tasks) return current
+        return {
+          ...current,
+          tasks: current.tasks.map((task) =>
+            task.id === taskId ? { ...task, ...payload, updated_at: new Date().toISOString() } : task,
+          ),
+        }
+      })
+
+      return { previous, previousProject }
     },
     onError: (error, _vars, context) => {
       context?.previous.forEach(([key, value]) => queryClient.setQueryData(key, value))
+      if (context?.previousProject) {
+        queryClient.setQueryData(['project', projectId], context.previousProject)
+      }
       setInlineError(
         error instanceof ApiError ? error.message : 'Task update failed. The board was rolled back.',
       )
@@ -86,6 +102,7 @@ export function ProjectDetailPage() {
     onSettled: async () => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['tasks', projectId] }),
+        queryClient.invalidateQueries({ queryKey: ['project', projectId] }),
         queryClient.invalidateQueries({ queryKey: ['project-stats', projectId] }),
         queryClient.invalidateQueries({ queryKey: ['project-insights', projectId] }),
       ])
@@ -121,13 +138,24 @@ export function ProjectDetailPage() {
     onSuccess: () => navigate('/projects'),
   })
 
+  const taskData = useProjectDetailTasks
+    ? {
+        tasks: projectQuery.data?.tasks ?? [],
+        meta: {
+          page: 1,
+          limit: projectQuery.data?.tasks.length ?? 0,
+          total: projectQuery.data?.tasks.length ?? 0,
+        },
+      }
+    : tasksQuery.data
+
   const groupedTasks = useMemo(() => {
-    const list = tasksQuery.data?.tasks ?? []
+    const list = taskData?.tasks ?? []
     return columns.map((column) => ({
       ...column,
       tasks: list.filter((task) => task.status === column.id),
     }))
-  }, [tasksQuery.data?.tasks])
+  }, [taskData?.tasks])
 
   const assigneeOptions = statsQuery.data?.by_assignee ?? []
   const isOwner = projectQuery.data?.owner_id === user?.id
@@ -305,14 +333,16 @@ export function ProjectDetailPage() {
                 </div>
 
                 {inlineError ? <SurfaceMessage message={inlineError} tone="error" /> : null}
-                {tasksQuery.isLoading ? <SurfaceMessage message="Loading tasks..." /> : null}
-                {tasksQuery.isError ? <SurfaceMessage message="Unable to load tasks." tone="error" /> : null}
+                {!useProjectDetailTasks && tasksQuery.isLoading ? <SurfaceMessage message="Loading tasks..." /> : null}
+                {!useProjectDetailTasks && tasksQuery.isError ? (
+                  <SurfaceMessage message="Unable to load tasks." tone="error" />
+                ) : null}
 
-                {tasksQuery.data && tasksQuery.data.tasks.length === 0 ? (
+                {taskData && taskData.tasks.length === 0 ? (
                   <SurfaceMessage message="No tasks match the current filters." />
                 ) : null}
 
-                {tasksQuery.data?.tasks.length ? (
+                {taskData?.tasks.length ? (
                   <>
                     <div className="mt-6 grid gap-4 xl:grid-cols-3">
                       {groupedTasks.map((column) => (
@@ -425,7 +455,11 @@ export function ProjectDetailPage() {
                       <button
                         type="button"
                         className="button-secondary"
-                        disabled={(tasksQuery.data.meta.page * tasksQuery.data.meta.limit) >= tasksQuery.data.meta.total}
+                        disabled={
+                          useProjectDetailTasks ||
+                          !taskData ||
+                          (taskData.meta.page * taskData.meta.limit) >= taskData.meta.total
+                        }
                         onClick={() => setFilters((current) => ({ ...current, page: current.page + 1 }))}
                       >
                         Next

@@ -143,7 +143,7 @@ func (s *Service) List(ctx context.Context, identity auth.Identity, page, limit 
 		from projects p
 		where p.owner_id = $1
 		   or exists(select 1 from tasks t where t.project_id = p.id and t.assignee_id = $1)
-		order by p.created_at desc
+		order by p.created_at desc, p.id desc
 		limit $2 offset $3
 	`, identity.UserID, limit, (page-1)*limit)
 	if err != nil {
@@ -192,7 +192,7 @@ func (s *Service) Detail(ctx context.Context, identity auth.Identity, projectID 
 		       coalesce(to_char(due_date, 'YYYY-MM-DD'), ''), created_at, updated_at
 		from tasks
 		where project_id = $1
-		order by created_at desc
+		order by created_at desc, id desc
 	`, projectID)
 	if err != nil {
 		return ProjectDetail{}, err

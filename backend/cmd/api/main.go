@@ -26,11 +26,7 @@ func main() {
 	}
 	defer application.Close()
 
-	server := &http.Server{
-		Addr:              ":" + cfg.Port,
-		Handler:           application.Router(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	server := newHTTPServer(":"+cfg.Port, application.Router())
 
 	serverErrors := make(chan error, 1)
 	go func() {
@@ -59,5 +55,16 @@ func main() {
 		if closeErr := server.Close(); closeErr != nil {
 			log.Error("forced shutdown failed", slog.Any("error", closeErr))
 		}
+	}
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 }

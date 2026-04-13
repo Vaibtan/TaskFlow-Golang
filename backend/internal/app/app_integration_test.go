@@ -7,10 +7,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +20,8 @@ import (
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/config"
 	platformdb "github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/db"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/logger"
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -118,6 +122,19 @@ func TestUpdateTaskRejectsUnknownAssignee(t *testing.T) {
 	})
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for unknown assignee, got %d: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestListTasksRejectsInvalidAssigneeFilter(t *testing.T) {
+	server := newTestServer(t)
+
+	ownerToken := loginSeedUser(t, server)
+	projectID := createProject(t, server, ownerToken, "Filter Validation Project")
+	_ = createTask(t, server, ownerToken, projectID, "Task for filtering", "test@example.com")
+
+	recorder := doJSONRequest(t, server, http.MethodGet, "/projects/"+projectID+"/tasks?assignee=not-a-uuid", ownerToken, nil)
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid assignee filter, got %d: %s", recorder.Code, recorder.Body.String())
 	}
 }
 
@@ -325,6 +342,268 @@ func TestProjectInsightsSummarizeWorkloadThroughputAndActivity(t *testing.T) {
 	}
 }
 
+func TestProjectsPaginationUsesStableOrderForSameTimestamp(t *testing.T) {
+	server := newTestServer(t)
+
+	userEmail := "stable-projects@example.com"
+	userToken := registerUser(t, server, userEmail)
+	userID := lookupUserIDInDB(t, userEmail)
+	pool := openTestPool(t)
+
+	createdAt := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	firstID := uuid.MustParse("00000000-0000-0000-0000-000000000001")
+	secondID := uuid.MustParse("00000000-0000-0000-0000-000000000002")
+
+	if _, err := pool.Exec(context.Background(), `
+		insert into projects (id, name, description, owner_id, created_at)
+		values ($1, 'Stable Project A', 'same timestamp', $3, $4),
+		       ($2, 'Stable Project B', 'same timestamp', $3, $4)
+	`, firstID, secondID, userID, createdAt); err != nil {
+		t.Fatalf("insert stable projects: %v", err)
+	}
+
+	firstPage := doJSONRequest(t, server, http.MethodGet, "/projects?page=1&limit=1", userToken, nil)
+	if firstPage.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", firstPage.Code, firstPage.Body.String())
+	}
+	secondPage := doJSONRequest(t, server, http.MethodGet, "/projects?page=2&limit=1", userToken, nil)
+	if secondPage.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", secondPage.Code, secondPage.Body.String())
+	}
+
+	var pageOne struct {
+		Projects []struct {
+			ID string `json:"id"`
+		} `json:"projects"`
+	}
+	if err := json.Unmarshal(firstPage.Body.Bytes(), &pageOne); err != nil {
+		t.Fatalf("unmarshal first page: %v", err)
+	}
+	var pageTwo struct {
+		Projects []struct {
+			ID string `json:"id"`
+		} `json:"projects"`
+	}
+	if err := json.Unmarshal(secondPage.Body.Bytes(), &pageTwo); err != nil {
+		t.Fatalf("unmarshal second page: %v", err)
+	}
+
+	if len(pageOne.Projects) != 1 || len(pageTwo.Projects) != 1 {
+		t.Fatalf("expected 1 project per page, got %+v and %+v", pageOne.Projects, pageTwo.Projects)
+	}
+	if pageOne.Projects[0].ID != secondID.String() {
+		t.Fatalf("expected newest tie-break project %s on first page, got %s", secondID, pageOne.Projects[0].ID)
+	}
+	if pageTwo.Projects[0].ID != firstID.String() {
+		t.Fatalf("expected second project %s on second page, got %s", firstID, pageTwo.Projects[0].ID)
+	}
+}
+
+func TestTaskPaginationUsesStableOrderForSameTimestamp(t *testing.T) {
+	server := newTestServer(t)
+
+	ownerToken := loginSeedUser(t, server)
+	ownerID := lookupUserIDInDB(t, "test@example.com")
+	projectID := createProject(t, server, ownerToken, "Stable Task Project")
+	pool := openTestPool(t)
+
+	createdAt := time.Date(2026, time.February, 3, 4, 5, 6, 0, time.UTC)
+	firstID := uuid.MustParse("10000000-0000-0000-0000-000000000001")
+	secondID := uuid.MustParse("10000000-0000-0000-0000-000000000002")
+
+	if _, err := pool.Exec(context.Background(), `
+		insert into tasks (
+			id, title, description, status, priority, project_id, assignee_id, created_by, created_at, updated_at
+		)
+		values
+			($1, 'Stable Task A', 'same timestamp', 'todo', 'medium', $3, $4, $4, $5, $5),
+			($2, 'Stable Task B', 'same timestamp', 'todo', 'medium', $3, $4, $4, $5, $5)
+	`, firstID, secondID, projectID, ownerID, createdAt); err != nil {
+		t.Fatalf("insert stable tasks: %v", err)
+	}
+
+	firstPage := doJSONRequest(t, server, http.MethodGet, "/projects/"+projectID+"/tasks?page=1&limit=1", ownerToken, nil)
+	if firstPage.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", firstPage.Code, firstPage.Body.String())
+	}
+	secondPage := doJSONRequest(t, server, http.MethodGet, "/projects/"+projectID+"/tasks?page=2&limit=1", ownerToken, nil)
+	if secondPage.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", secondPage.Code, secondPage.Body.String())
+	}
+
+	var pageOne struct {
+		Tasks []struct {
+			ID string `json:"id"`
+		} `json:"tasks"`
+	}
+	if err := json.Unmarshal(firstPage.Body.Bytes(), &pageOne); err != nil {
+		t.Fatalf("unmarshal first page: %v", err)
+	}
+	var pageTwo struct {
+		Tasks []struct {
+			ID string `json:"id"`
+		} `json:"tasks"`
+	}
+	if err := json.Unmarshal(secondPage.Body.Bytes(), &pageTwo); err != nil {
+		t.Fatalf("unmarshal second page: %v", err)
+	}
+
+	if len(pageOne.Tasks) != 1 || len(pageTwo.Tasks) != 1 {
+		t.Fatalf("expected 1 task per page, got %+v and %+v", pageOne.Tasks, pageTwo.Tasks)
+	}
+	if pageOne.Tasks[0].ID != secondID.String() {
+		t.Fatalf("expected newest tie-break task %s on first page, got %s", secondID, pageOne.Tasks[0].ID)
+	}
+	if pageTwo.Tasks[0].ID != firstID.String() {
+		t.Fatalf("expected second task %s on second page, got %s", firstID, pageTwo.Tasks[0].ID)
+	}
+}
+
+func TestRecoveredPanicsStillEmitLogsAndMetrics(t *testing.T) {
+	var logOutput bytes.Buffer
+	requestLogger := slog.New(slog.NewJSONHandler(&logOutput, nil))
+	application := newTestApplication(t, requestLogger)
+
+	router, ok := application.Router().(*chi.Mux)
+	if !ok {
+		t.Fatalf("expected chi router, got %T", application.Router())
+	}
+	router.Get("/panic", func(http.ResponseWriter, *http.Request) {
+		panic("boom")
+	})
+
+	server := httptest.NewServer(application.Router())
+	t.Cleanup(server.Close)
+
+	panicRecorder := doJSONRequest(t, server, http.MethodGet, "/panic", "", nil)
+	if panicRecorder.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d: %s", panicRecorder.Code, panicRecorder.Body.String())
+	}
+
+	logs := logOutput.String()
+	if !strings.Contains(logs, `"path":"/panic"`) || !strings.Contains(logs, `"status":500`) {
+		t.Fatalf("expected recovered panic request to be logged with status 500, got %s", logs)
+	}
+
+	metrics := scrapeMetrics(t, server)
+	fragment := `taskflow_http_requests_total{method="GET",route="/panic",status_class="5xx"} 1`
+	if !strings.Contains(metrics, fragment) {
+		t.Fatalf("expected panic request metrics, got %s", metrics)
+	}
+}
+
+func TestConcurrentTaskUpdatePreservesCommittedStatus(t *testing.T) {
+	server := newTestServer(t)
+
+	ownerToken := loginSeedUser(t, server)
+	projectID := createProject(t, server, ownerToken, "Concurrent Project")
+	taskID := createTask(t, server, ownerToken, projectID, "Concurrent Task", "test@example.com")
+	pool := openTestPool(t)
+
+	lockCtx := context.Background()
+	lockTx, err := pool.Begin(lockCtx)
+	if err != nil {
+		t.Fatalf("begin lock tx: %v", err)
+	}
+	defer lockTx.Rollback(lockCtx)
+
+	var locked int
+	if err := lockTx.QueryRow(lockCtx, `select 1 from tasks where id = $1 for update`, taskID).Scan(&locked); err != nil {
+		t.Fatalf("lock task row: %v", err)
+	}
+
+	var (
+		recorderCh = make(chan *httptest.ResponseRecorder, 1)
+		errorCh    = make(chan error, 1)
+		wg         sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		payload, err := json.Marshal(map[string]string{"title": "Concurrent Task Renamed"})
+		if err != nil {
+			errorCh <- err
+			return
+		}
+
+		req := httptest.NewRequest(http.MethodPatch, server.URL+"/tasks/"+taskID, bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+ownerToken)
+
+		recorder := httptest.NewRecorder()
+		server.Config.Handler.ServeHTTP(recorder, req)
+		recorderCh <- recorder
+	}()
+
+	time.Sleep(200 * time.Millisecond)
+
+	lockErr := error(nil)
+	if _, err := lockTx.Exec(lockCtx, `
+		update tasks
+		set status = 'done',
+		    completed_at = now(),
+		    updated_at = now()
+		where id = $1
+	`, taskID); err != nil {
+		lockErr = err
+	}
+	if lockErr == nil {
+		lockErr = lockTx.Commit(lockCtx)
+	}
+	if lockErr != nil {
+		t.Fatalf("commit status update: %v", lockErr)
+	}
+
+	wg.Wait()
+	select {
+	case err := <-errorCh:
+		t.Fatalf("build concurrent request: %v", err)
+	default:
+	}
+
+	var recorder *httptest.ResponseRecorder
+	select {
+	case recorder = <-recorderCh:
+	default:
+		t.Fatal("expected update response recorder")
+	}
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", recorder.Code, recorder.Body.String())
+	}
+
+	var response struct {
+		Title  string `json:"title"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("unmarshal update response: %v", err)
+	}
+	if response.Title != "Concurrent Task Renamed" {
+		t.Fatalf("expected renamed title, got %q", response.Title)
+	}
+	if response.Status != "done" {
+		t.Fatalf("expected committed status to be preserved, got %q", response.Status)
+	}
+
+	var (
+		status      string
+		completedAt *time.Time
+	)
+	if err := pool.QueryRow(context.Background(), `
+		select status, completed_at
+		from tasks
+		where id = $1
+	`, taskID).Scan(&status, &completedAt); err != nil {
+		t.Fatalf("load updated task: %v", err)
+	}
+	if status != "done" {
+		t.Fatalf("expected task status done in database, got %q", status)
+	}
+	if completedAt == nil {
+		t.Fatal("expected completed_at to remain set")
+	}
+}
+
 func TestSeedRestoresProjectAndTasks(t *testing.T) {
 	cfg := config.Load()
 	cfg.DatabaseURL = getenv("TASKFLOW_TEST_DATABASE_URL", "postgres://taskflow:taskflow@127.0.0.1:5432/taskflow?sslmode=disable")
@@ -396,6 +675,15 @@ func TestSeedRestoresProjectAndTasks(t *testing.T) {
 func newTestServer(t *testing.T) *httptest.Server {
 	t.Helper()
 
+	application := newTestApplication(t, logger.New("test"))
+	server := httptest.NewServer(application.Router())
+	t.Cleanup(server.Close)
+	return server
+}
+
+func newTestApplication(t *testing.T, requestLogger *slog.Logger) *app.App {
+	t.Helper()
+
 	cfg := config.Load()
 	cfg.DatabaseURL = getenv("TASKFLOW_TEST_DATABASE_URL", "postgres://taskflow:taskflow@127.0.0.1:5432/taskflow?sslmode=disable")
 	cfg.JWTSecret = "test-secret"
@@ -405,15 +693,17 @@ func newTestServer(t *testing.T) *httptest.Server {
 
 	resetDatabase(t, cfg.DatabaseURL)
 
-	application, err := app.New(cfg, logger.New("test"))
+	if requestLogger == nil {
+		requestLogger = logger.New("test")
+	}
+
+	application, err := app.New(cfg, requestLogger)
 	if err != nil {
 		t.Fatalf("create app: %v", err)
 	}
 
 	t.Cleanup(application.Close)
-	server := httptest.NewServer(application.Router())
-	t.Cleanup(server.Close)
-	return server
+	return application
 }
 
 func resetDatabase(t *testing.T, databaseURL string) {
@@ -432,6 +722,29 @@ func resetDatabase(t *testing.T, databaseURL string) {
 	if _, err := pool.Exec(context.Background(), `truncate table tasks, projects, users cascade`); err != nil {
 		t.Fatalf("truncate db: %v", err)
 	}
+}
+
+func openTestPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+
+	databaseURL := getenv("TASKFLOW_TEST_DATABASE_URL", "postgres://taskflow:taskflow@127.0.0.1:5432/taskflow?sslmode=disable")
+	pool, err := pgxpool.New(context.Background(), databaseURL)
+	if err != nil {
+		t.Fatalf("connect db: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+func lookupUserIDInDB(t *testing.T, email string) uuid.UUID {
+	t.Helper()
+
+	pool := openTestPool(t)
+	var userID uuid.UUID
+	if err := pool.QueryRow(context.Background(), `select id from users where email = $1`, email).Scan(&userID); err != nil {
+		t.Fatalf("lookup user id: %v", err)
+	}
+	return userID
 }
 
 func loginSeedUser(t *testing.T, server *httptest.Server) string {

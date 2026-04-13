@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	chiMiddleware "github.com/go-chi/chi/v5/middleware"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -69,6 +70,31 @@ func TestMetricsNormalizeChiRoutePatterns(t *testing.T) {
 	}
 	if !strings.Contains(body, `route="/projects/{id}"`) {
 		t.Fatalf("expected normalized chi route pattern in metrics output, got %s", body)
+	}
+}
+
+func TestMetricsCaptureRecoveredPanics(t *testing.T) {
+	t.Parallel()
+
+	registry := prometheus.NewRegistry()
+	instrumentation := New(WithRegistry(registry))
+
+	router := chi.NewRouter()
+	router.Use(instrumentation.Middleware)
+	router.Use(chiMiddleware.Recoverer)
+	router.Handle("/metrics", instrumentation.Handler())
+	router.Get("/panic", func(http.ResponseWriter, *http.Request) {
+		panic("boom")
+	})
+
+	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/panic", nil))
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+
+	body := recorder.Body.String()
+	if !strings.Contains(body, `taskflow_http_requests_total{method="GET",route="/panic",status_class="5xx"} 1`) {
+		t.Fatalf("expected recovered panic request counter in metrics output, got %s", body)
 	}
 }
 

@@ -62,9 +62,9 @@ func New(cfg config.Config, log *slog.Logger) (*App, error) {
 	router := chi.NewRouter()
 	router.Use(chiMiddleware.RequestID)
 	router.Use(chiMiddleware.RealIP)
-	router.Use(chiMiddleware.Recoverer)
 	router.Use(metricsService.Middleware)
 	router.Use(loggingMiddleware(log))
+	router.Use(chiMiddleware.Recoverer)
 
 	router.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
