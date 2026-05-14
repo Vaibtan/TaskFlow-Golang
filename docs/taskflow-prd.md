@@ -14,6 +14,8 @@ This is not a feature-maximization exercise. The system should feel intentionall
 - Docker Compose is the primary runtime path and must bring up database, API, frontend, and migration/seed flow with zero manual database setup.
 - Real-time updates are an architectural seam only, not a committed v1 implementation.
 - TDD is mandatory for implementation. Delivery will follow vertical red-green-refactor slices, not horizontal layer-by-layer buildout.
+- The assignment ships as a modular monolith, but the long-term platform direction is a distributed system with a strong Postgres-backed write core and separately scalable realtime, search, notification, and analytics planes.
+- Detailed post-assignment collaboration decisions are recorded in [design-decisions.md](design-decisions.md) and should be treated as the decision log for future sessions.
 
 ## Product and Domain Model
 
@@ -76,6 +78,165 @@ This is not a feature-maximization exercise. The system should feel intentionall
 - **Task interaction module**: task modal, optimistic status update, rollback handling, assignee search
 - **API client module**: typed requests, auth header injection, error normalization, retry policy
 - **UI shell module**: navbar, loading states, error states, empty states, responsive layout, dark mode persistence
+
+## Scalability Direction
+
+### Architectural stance
+
+TaskFlow should evolve into a distributed platform, but not by decomposing core CRUD logic too early. The right path is:
+
+- Keep project/task/workspace writes in a modular monolith for longer than most teams expect.
+- Make the system distributed around the write core first: stateless API replicas, Redis, background workers, search indexing, analytics pipelines, and a dedicated realtime delivery tier.
+- Extract services only where scaling characteristics, availability needs, or workload shape clearly diverge from the transactional core.
+
+### Target architecture
+
+- **Core write plane**: Go API replicas behind a load balancer, backed by PostgreSQL as the source of truth for projects, tasks, memberships, and transactional workflow state.
+- **Read/reactive plane**: durable domain events published from the write path via a transactional outbox, then consumed by downstream systems for realtime fanout, notifications, search, and analytics.
+- **Realtime plane**: separate WebSocket or SSE gateway tier responsible for subscriptions, fanout, reconnect handling, and workspace-level presence signals.
+- **Cache and coordination plane**: Redis cluster for distributed rate limiting, hot read caching, ephemeral coordination, and short-lived fanout state.
+- **Search plane**: OpenSearch or Elasticsearch for task/project/user search and advanced filtering beyond transactional SQL queries.
+- **Async processing plane**: background worker fleet consuming a durable queue or event bus for notifications, rollups, webhooks, exports, and indexing.
+- **Asset plane**: object storage plus CDN for attachments, avatars, and exported artifacts.
+- **Observability plane**: Prometheus, Grafana, logs, traces, and service-level dashboards separated from product-facing analytics.
+
+### Recommended extraction order
+
+The first capabilities to separate from the core API should be:
+
+- **Realtime delivery**
+- **Notifications**
+- **Search indexing and query**
+- **Analytics and rollups**
+- **Attachments and file processing**
+
+The project/task/workspace transactional core should remain together until real scale or organizational pressure makes further decomposition worth the cost.
+
+### Data and partitioning strategy
+
+- PostgreSQL remains the system of record for the core write path.
+- Add read replicas before considering write sharding.
+- Use the transactional outbox pattern before introducing heavier CDC-based complexity.
+- Make **workspace or organization** the long-term tenancy and partitioning key.
+- Keep IDs globally unique so future shard routing remains straightforward.
+- Avoid product features that require cross-workspace transactions.
+- Prefer a single write region first; add multi-region reads and edge delivery before any active-active write topology.
+
+### Rate limiting strategy
+
+Rate limiting should be distributed and policy-aware:
+
+- **Redis-backed token bucket** for general authenticated API traffic, where short human-driven bursts are normal and acceptable.
+- **Redis-backed GCRA** for auth and expensive endpoints, where smoother enforcement and stricter fairness matter more than burst tolerance.
+- Add **concurrency limits** for expensive operations such as insights generation, exports, or large search/index workloads, because request-rate limits alone do not protect CPU-heavy endpoints.
+- Apply coarse-grained edge or WAF limits in front of the application, then enforce business-aware limits inside the app.
+
+### Scaling principles
+
+- Separate stateful and stateless components early.
+- Prefer asynchronous fanout and read model updates over synchronous cross-service coupling.
+- Keep the write path simple, transactional, and strongly consistent.
+- Treat search, insights, activity feeds, and notifications as derived systems, not part of the canonical write transaction.
+- Delay database sharding until there is clear hot-tenant evidence and operational maturity to support it.
+- Do not split the system into microservices per entity; split by workload shape and operational boundary instead.
+
+## Collaboration and Distributed V1 Scope
+
+The post-assignment v1 collaboration roadmap extends TaskFlow into a local-first distributed system. Docker Compose remains the first supported environment for every new dependency and service. Production deployment to GCP and Cloudflare should happen only after the local distributed stack is stable.
+
+### V1 collaboration features
+
+- Workspace and membership model with roles: `owner`, `admin`, `member`, and `viewer`
+- Workspace-scoped invites for existing users and unregistered email addresses
+- Project subscription channels for live board updates
+- Task create, update, delete, and move broadcasts after committed REST writes
+- Drag/status sync across connected clients using REST commits and WebSocket broadcasts
+- LexoRank-style task ordering inside each project/status column
+- Collaborative Markdown editing for task descriptions
+- Task-scoped flat Markdown comments with realtime create/update/delete broadcasts
+- Presence, typing, and cursor state inside active task description editors
+- Reconnect/catch-up for missed project events and document updates
+- Snapshot fallback when replay is unavailable or compacted
+- In-app notifications generated asynchronously from committed events
+- Redis-backed rate limiting for REST, WebSocket connection attempts, durable collaboration updates, and noisy ephemeral messages
+
+### Explicitly out of scope for collaboration v1
+
+- Full offline editing
+- CRDT editing for every task scalar field
+- Collaborative task form editing
+- CRDT board ordering
+- Text-anchored comment annotations
+- Cloudflare Durable Objects as a required dependency
+- NATS, Kafka, or JetStream as required initial dependencies
+
+### Collaboration source of truth
+
+- PostgreSQL is canonical for project/task/workspace writes, collaborative document snapshots, and append-only CRDT update logs.
+- `tasks.description` remains a denormalized latest Markdown projection, not the canonical collaborative document state.
+- Redis stores ephemeral presence, cursor, typing, pub/sub fanout, and rate-limit state.
+- Collaboration gateway memory is only a hot cache for active connections and active documents.
+- Content updates must be persisted before being acknowledged or broadcast as durable document updates.
+
+### Collaboration data model
+
+Future migrations should add these durable models:
+
+- `workspaces`
+- `workspace_members`
+- `workspace_invites`
+- `project_events` or `workspace_events`
+- `outbox_events`
+- `collab_documents`
+- `collab_document_updates`
+- `task_comments`
+- `notifications`
+
+Existing `task_events` should remain product analytics/activity data. It should not become the replay stream for realtime clients.
+
+### Realtime protocol and consistency
+
+- V1 realtime transport is WebSocket only.
+- WebSocket uses a versioned generic JSON envelope.
+- Task metadata mutations remain REST-only in v1; WebSocket broadcasts committed results.
+- Collaborative document updates, cursor changes, typing state, presence, subscriptions, and acknowledgements use WebSocket.
+- Project events are ordered per project with monotonically increasing sequence numbers.
+- Delivery is at-least-once; clients must deduplicate by event ID and apply events by sequence.
+- Reconnect sends last-seen project/document sequence and receives replay or snapshot fallback.
+- Durable messages use per-message acknowledgements.
+- Presence, cursor, and typing messages are ephemeral and do not require acknowledgement.
+
+### Realtime authorization
+
+- WebSocket connection requires a valid JWT.
+- Every project and document subscription is authorized server-side.
+- Permission-changing events must revoke or downgrade existing subscriptions.
+- Token expiry closes the connection in v1; clients reconnect after refreshing auth through the normal auth path.
+- Document permissions inherit from workspace/project/task permissions. V1 does not add separate document ACLs.
+
+### Local distributed deployment
+
+The local Docker Compose stack should grow to include:
+
+- `redis` for presence, pub/sub, rate limiting, and ephemeral coordination
+- `api` for REST writes, workspace/membership policy, project events, and outbox inserts
+- `worker` for outbox relay, notifications, projections, and document snapshot/compaction jobs
+- `collab` for WebSocket sessions, CRDT sync, subscriptions, presence, cursor, typing, and reconnect/catch-up
+- `frontend` for the collaborative editor, live board updates, notifications, and reconnect handling
+- `prometheus` and `grafana` for API, worker, collab, Redis, and outbox observability
+
+Optional local services for later phases include OpenSearch, MinIO, MailHog, and NATS JetStream.
+
+### Production deployment direction
+
+- GCP is the primary origin platform for production.
+- Cloud Run should host the Go API, Go collaboration gateway, and worker services.
+- Cloud SQL should host PostgreSQL.
+- Memorystore should host Redis.
+- Pub/Sub can be used after the Postgres outbox relay abstraction is stable.
+- Cloud Storage should back attachments later.
+- Cloudflare should provide DNS, TLS, CDN, WAF, bot protection, edge-level rate limiting, and reverse proxying to GCP.
+- Cloudflare Durable Objects can be evaluated later for edge-hosted collaboration rooms, but they are not required for v1.
 
 ## TDD Delivery Strategy
 

@@ -1,6 +1,7 @@
 # Plan: TaskFlow Implementation
 
 > Source PRD: [docs/taskflow-prd.md](../docs/taskflow-prd.md)
+> Collaboration decision log: [docs/design-decisions.md](../docs/design-decisions.md)
 
 ## Architectural decisions
 
@@ -13,6 +14,12 @@
 - **Observability split**: operational telemetry lives outside the product UI via Prometheus and Grafana; product-facing insights live inside the app
 - **Metrics discipline**: Prometheus metrics use only low-cardinality labels such as route templates, status classes, actions, and bounded enums
 - **Analytics correctness**: in-app project insights should be backed by explicit task lifecycle data such as completion timestamps and task events, not inferred loosely from `updated_at`
+- **Distributed v1 posture**: keep project/task/workspace writes in the Go API, then add Redis, worker, and collab services around the write core
+- **Realtime transport**: WebSocket only for collaboration v1
+- **Realtime writes**: task metadata writes stay REST-only; WebSocket broadcasts committed domain events and carries collaborative document traffic
+- **Event backbone**: Postgres transactional outbox plus Redis pub/sub first; NATS/Kafka can be introduced later after event contracts stabilize
+- **Collaboration state**: Postgres snapshots and CRDT update logs are canonical; Redis is ephemeral; gateway memory is only a local hot cache
+- **Tenant boundary**: workspace is the long-term membership, subscription, rate-limit, analytics, and shard key
 
 ---
 
@@ -216,3 +223,220 @@ Deliver an in-app insights experience for project owners and collaborators. Expo
 - [x] Complete Phase 9 before considering any in-app analytics work
 - [x] Complete Phase 10 before building cycle-time or throughput charts in the product UI
 - [x] Treat Phase 11 as optional until operational telemetry is stable and useful
+
+---
+
+## Phase 12: Workspace and Membership Foundation
+
+**User stories**: workspace ownership, member management, invite acceptance, role-aware project access
+
+### What to build
+
+Introduce workspaces as the root tenant and permission boundary. Existing projects should be attached to workspaces without breaking the current project workflow. Workspace owners/admins can add existing users or create pending email invites.
+
+### Acceptance criteria
+
+- [ ] Existing users and seed data are migrated into default workspaces
+- [ ] Projects belong to a workspace
+- [ ] Workspace members support `owner`, `admin`, `member`, and `viewer`
+- [ ] Workspace owner/admin can add an existing user by email
+- [ ] Workspace owner/admin can create a pending invite for an unregistered email
+- [ ] Project/task authorization is workspace-aware and preserves existing valid flows
+- [ ] Docker startup and migrations remain automatic
+
+---
+
+## Phase 13: Project Events and Transactional Outbox
+
+**User stories**: reliable board replay, durable activity source, async event delivery
+
+### What to build
+
+Create a durable ordered event stream for projects and a transactional outbox for publishing committed changes. Task, project, membership, and later comment mutations should write domain state and events in the same transaction.
+
+### Acceptance criteria
+
+- [ ] `project_events` or `workspace_events` records committed domain events with per-project sequence numbers
+- [ ] `outbox_events` records relayable events in the same transaction as domain writes
+- [ ] Task create/update/delete emits durable project events
+- [ ] Project/member changes emit durable project or workspace events
+- [ ] Clients can request events after a last-seen sequence
+- [ ] Existing `task_events` remains analytics/activity data, not the realtime replay stream
+
+---
+
+## Phase 14: Redis and Realtime Gateway Skeleton
+
+**User stories**: authenticated realtime connection, project subscription, cross-gateway fanout
+
+### What to build
+
+Add Redis to local Compose and introduce a separate Go collaboration gateway. The gateway authenticates WebSocket connections, authorizes subscriptions, tracks local connections, and relays project events through Redis pub/sub.
+
+### Acceptance criteria
+
+- [ ] Docker Compose starts Redis, API, collab gateway, worker, frontend, Prometheus, and Grafana
+- [ ] Collab gateway exposes health and metrics endpoints
+- [ ] WebSocket connect requires a valid JWT
+- [ ] Client can subscribe and unsubscribe to an authorized project
+- [ ] Unauthorized subscriptions return protocol errors
+- [ ] Redis pub/sub delivers events across gateway instances locally
+- [ ] Gateway uses bounded per-connection send queues
+
+---
+
+## Phase 15: Live Board Updates and Reconnect
+
+**User stories**: see other users' committed task changes, reconnect after network interruption
+
+### What to build
+
+Wire committed project events into the frontend board. Connected clients apply task create/update/delete/move events idempotently and recover missed events with replay or snapshot fallback.
+
+### Acceptance criteria
+
+- [ ] Task create events appear on other connected clients without refresh
+- [ ] Task update/status move events appear on other connected clients without refresh
+- [ ] Task delete events remove cards on other connected clients
+- [ ] Client tracks last-seen project sequence
+- [ ] Reconnect replays missed project events when available
+- [ ] Snapshot fallback refreshes the board when replay is unavailable
+- [ ] Duplicate events are ignored by event ID or sequence
+
+---
+
+## Phase 16: Transactional Task Ordering
+
+**User stories**: deterministic task order, collaborative drag/status sync
+
+### What to build
+
+Add server-owned LexoRank-style task ordering inside each project/status column. Drag/drop sends movement intent through REST, the API computes the canonical rank transactionally, and realtime broadcasts the committed move.
+
+### Acceptance criteria
+
+- [ ] Tasks have a stable rank inside each project/status column
+- [ ] Board queries order by status and rank
+- [ ] Drag/drop sends target status and neighboring task context
+- [ ] Server computes rank; clients do not write canonical ranks directly
+- [ ] Concurrent inserts into the same gap result in deterministic distinct ranks
+- [ ] Realtime broadcasts `task.moved` after commit
+- [ ] Column rebalance is supported when ranks become too dense
+
+---
+
+## Phase 17: Collaborative Task Description Documents
+
+**User stories**: simultaneous Markdown editing, durable document recovery, description projection
+
+### What to build
+
+Introduce the collaborative document model for task descriptions. Documents are lazily created from existing task descriptions, CRDT updates are persisted before broadcast, snapshots compact replay cost, and `tasks.description` becomes a projection.
+
+### Acceptance criteria
+
+- [ ] Opening a collaborative editor creates or loads the task description document
+- [ ] Existing scalar descriptions initialize the first document snapshot
+- [ ] Every content update is appended to `collab_document_updates`
+- [ ] `collab_documents` stores latest snapshot metadata and text projection
+- [ ] `tasks.description` is updated from the document projection
+- [ ] REST description writes go through the collaborative document path
+- [ ] Snapshot and compaction policy retains a safe update tail
+
+---
+
+## Phase 18: Collaborative Editor UI and Presence
+
+**User stories**: edit Markdown together, see typing/cursors, recover after reconnect
+
+### What to build
+
+Add the frontend collaborative Markdown editor and WebSocket protocol handling for document sync, per-message ACKs, cursor updates, typing state, presence, and reconnect/catch-up.
+
+### Acceptance criteria
+
+- [ ] Editor connects to the collab gateway using the versioned WebSocket envelope
+- [ ] Document updates are acknowledged with durable sequence numbers
+- [ ] Multiple clients can edit the same task description concurrently
+- [ ] Cursor and typing state is visible while users are active
+- [ ] Presence expires automatically when clients disconnect unexpectedly
+- [ ] Token expiry closes the socket and reconnect uses the normal auth flow
+- [ ] Replay or snapshot fallback restores editor state after reconnect
+
+---
+
+## Phase 19: Task Comments and Activity Feed
+
+**User stories**: discuss task work, see recent project activity, receive realtime comment updates
+
+### What to build
+
+Add flat task-scoped Markdown comments through REST and broadcast comment create/update/delete events through the project event stream. Build activity feed reads from durable project events.
+
+### Acceptance criteria
+
+- [ ] Users with write access can create task comments
+- [ ] Comment author, admin, or owner can edit/delete comments
+- [ ] Viewers can read comments but cannot write them
+- [ ] Comment changes emit project events and outbox events
+- [ ] Connected project clients receive realtime comment updates
+- [ ] Project activity feed reads from durable project events
+
+---
+
+## Phase 20: Notifications Worker
+
+**User stories**: receive in-app notifications for assignments, comments, and invite events
+
+### What to build
+
+Create an async notification path from outbox events. The worker applies notification rules, writes notifications, and broadcasts online notifications through the realtime gateway.
+
+### Acceptance criteria
+
+- [ ] Notification worker consumes committed outbox events
+- [ ] Assignee receives notification when assigned a task
+- [ ] Task creator/assignee receives notification when someone comments
+- [ ] Invite acceptance or access changes can notify workspace admins
+- [ ] Notifications are stored durably and can be listed by the current user
+- [ ] Online users receive `notification.created` over WebSocket
+
+---
+
+## Phase 21: Redis-Backed Rate Limiting
+
+**User stories**: fair API usage, protected auth endpoints, protected collaboration gateway
+
+### What to build
+
+Add distributed rate limits using Redis. General REST traffic uses token bucket. Auth and expensive endpoints use GCRA. WebSocket connection attempts, subscriptions, durable document updates, and ephemeral traffic have separate policies.
+
+### Acceptance criteria
+
+- [ ] General authenticated REST API uses Redis-backed token bucket
+- [ ] Auth and expensive endpoints use Redis-backed GCRA
+- [ ] WebSocket connection attempts are limited by IP and user
+- [ ] Active connections and subscriptions have per-user limits
+- [ ] Durable document updates have per-user/document limits
+- [ ] Ephemeral cursor/typing traffic is throttled or coalesced
+- [ ] Rate-limit rejections emit metrics and structured errors
+
+---
+
+## Phase 22: Distributed Observability Hardening
+
+**User stories**: observe API, collab, worker, Redis, outbox, realtime health
+
+### What to build
+
+Extend telemetry and dashboards for the distributed local stack. Add service-level metrics for collab gateway, worker, Redis usage, outbox lag, replay behavior, backpressure, and collaboration traffic.
+
+### Acceptance criteria
+
+- [ ] API, collab gateway, and worker expose Prometheus metrics
+- [ ] Outbox lag and retry counts are visible
+- [ ] WebSocket connection count, subscription count, and reconnect rate are visible
+- [ ] Slow-client disconnects and dropped/coalesced ephemeral messages are visible
+- [ ] Document update latency and snapshot/compaction activity are visible
+- [ ] Redis-dependent features expose failure/degradation metrics
+- [ ] Grafana dashboard includes distributed collaboration panels

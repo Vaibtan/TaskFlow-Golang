@@ -5,7 +5,7 @@ TaskFlow is a full-stack task management system built for the take-home assignme
 ## 1. Overview
 
 - **Backend**: Go modular monolith, `chi`, `pgx`, `golang-migrate`, `slog`, Prometheus instrumentation
-- **Frontend**: React + TypeScript, React Router, TanStack Query, React Hook Form, Zod, and a custom component system built with Tailwind-based UI primitives
+- **Frontend**: React + TypeScript, React Router, TanStack Query, Zod, and a custom component system built with Tailwind-based UI primitives
 - **Database**: PostgreSQL, run through Docker only
 - **Monitoring**: Prometheus + Grafana for operational telemetry, plus an in-app project insights dashboard
 - **Runtime**: Docker Compose brings up PostgreSQL, API, frontend, Prometheus, and Grafana
@@ -40,7 +40,9 @@ TaskFlow is a full-stack task management system built for the take-home assignme
 - **Grafana dashboard**: preprovisioned operational dashboard for local review and debugging
 - **Docker stack**: PostgreSQL, API, frontend, Prometheus, and Grafana
 
-## System Design Diagram
+## Current System Design Diagram
+
+This diagram shows the system that is implemented today. The post-assignment distributed collaboration architecture is documented later in this README and in the saved planning docs.
 
 ```mermaid
 flowchart LR
@@ -82,7 +84,7 @@ flowchart LR
     FE -->|Insights API| API
 ```
 
-## 2. Architecture Decisions
+## 2. Current Architecture Decisions
 
 - I kept the backend as a modular monolith instead of over-engineering it into multiple services. That keeps the system easier to reason about while still allowing clear domain boundaries across auth, projects, tasks, users, and platform concerns.
 - PostgreSQL is managed only through Docker so the project stays reproducible and reviewers do not need a host database install.
@@ -95,9 +97,63 @@ flowchart LR
 - Owner or task creator can delete tasks.
 - The frontend is board-first because task status is the most important state transition in this product. Filters, optimistic status updates, and visible loading/error/empty states are treated as core UX, not polish.
 - The backend records task lifecycle events and completion timestamps so throughput, recent activity, workload, and cycle-time reporting are based on durable domain data rather than guessed from `updated_at`.
-- Real-time updates are intentionally left out of the first implementation even though the design can accommodate them later. The priority here was correctness, reviewability, and a strong Docker path.
+- Realtime and collaborative editing are not implemented in the current app. The next architecture phase adds them around the existing write core instead of replacing the working modular monolith.
 
-## 3. Running Locally
+## 3. Planned Distributed Direction
+
+TaskFlow is now moving beyond the assignment baseline toward a scalable collaborative task platform. These items are planned architecture, not current runtime services, and should be implemented Docker-first before any production deployment.
+
+- Add a workspace, membership, invite, and role model before true collaboration so project access is explicit instead of inferred only from task assignment.
+- Add `project_events` and a transactional outbox so domain writes, realtime replay, notification generation, search indexing, and analytics projections are driven from committed events.
+- Add Redis, a Go worker service, and a separate Go collaboration gateway to the local Docker stack. PostgreSQL remains the source of truth for domain data and durable collaboration state.
+- Use WebSocket-only realtime for v1 collaboration. WebSocket handles subscriptions, presence, cursor state, typing state, collaborative document updates, acknowledgements, reconnect/catch-up, backpressure, and protocol errors.
+- Keep task metadata writes REST-only in v1. The API commits task changes transactionally, and the realtime gateway broadcasts the committed results.
+- Support live board updates and drag/status sync through REST commits plus WebSocket broadcasts. Board ordering should use server-owned rank values, not CRDT ordering.
+- Support collaborative Markdown task descriptions with CRDT documents stored as PostgreSQL snapshots plus append-only update logs. `tasks.description` remains a denormalized latest-text projection.
+- Route all task description writes through the collaborative document path once collaboration is enabled. REST `PATCH /tasks/:id` should not directly overwrite `tasks.description`.
+- Add flat task comments with realtime broadcasts, an async notification worker, search/indexing pipeline, attachment service, workspace analytics rollups, and shard-ready tenancy boundaries.
+- Add Redis-backed rate limiting: token bucket for general authenticated API traffic, GCRA for auth and expensive endpoints, and separate policies for WebSocket connections, subscriptions, durable document updates, and ephemeral messages.
+- Use GCP as the production origin platform after the local distributed stack is stable: Cloud Run for API/collab/worker, Cloud SQL for PostgreSQL, Memorystore for Redis, and Cloudflare for DNS, TLS, CDN, WAF, bot protection, and edge-level rate limiting.
+- Keep NATS JetStream, Kafka, Cloud Pub/Sub, OpenSearch, MinIO, and Cloudflare Durable Objects as later options after local event contracts and collaboration behavior are proven.
+
+### Planned Distributed Architecture
+
+```mermaid
+flowchart LR
+    U[User Browser]
+    FE[React Frontend]
+    API[Go API<br/>REST write core]
+    COLLAB[Go Collab Gateway<br/>WebSocket]
+    WORKER[Go Worker]
+    DB[(PostgreSQL<br/>domain data, outbox, CRDT logs)]
+    REDIS[(Redis<br/>presence, pub/sub, rate limits)]
+    SEARCH[(Search Index<br/>future)]
+    OBJ[(Attachment Storage<br/>future)]
+    PROM[Prometheus]
+    GRAF[Grafana]
+    CF[Cloudflare Edge<br/>future production]
+
+    U --> CF
+    CF --> FE
+    FE -->|REST /api| API
+    FE -->|WebSocket| COLLAB
+    API --> DB
+    API --> REDIS
+    API --> OBJ
+    API -->|outbox rows| DB
+    WORKER -->|poll/relay outbox| DB
+    WORKER --> REDIS
+    WORKER --> SEARCH
+    WORKER --> OBJ
+    COLLAB --> DB
+    COLLAB --> REDIS
+    API --> PROM
+    COLLAB --> PROM
+    WORKER --> PROM
+    PROM --> GRAF
+```
+
+## 4. Running Locally
 
 - Docker Desktop or Docker Engine with Docker Compose
 - Optional for backend-only local development: Go `1.24.13`
@@ -258,7 +314,7 @@ Check the product:
 - Create or move a task
 - Switch to the `Insights` view and confirm throughput, workload, and activity are visible
 
-## 4. Running Migrations
+## 5. Running Migrations
 
 Migrations run automatically when the API starts.
 
@@ -271,7 +327,7 @@ docker compose down -v
 docker compose up --build -d
 ```
 
-## 5. Test Credentials
+## 6. Test Credentials
 
 ```text
 Email:    test@example.com
@@ -280,7 +336,7 @@ Password: password123
 
 These credentials are seeded automatically on startup.
 
-## 6. API Reference
+## 7. API Reference
 
 ### Auth
 
@@ -448,8 +504,7 @@ Example insights response:
       "assignee_id": "uuid",
       "name": "TaskFlow Demo",
       "total": 4,
-      "overdue": 1,
-      "done": 2
+      "overdue": 1
     }
   ],
   "throughput": [
@@ -646,16 +701,23 @@ Not found:
 }
 ```
 
-## 7. What I'd Do With More Time
+## 8. Implementation Roadmap
 
-- Add a collaborator membership model instead of deriving collaboration from assigned work.
-- Add backend audit events for task mutations and ownership-sensitive actions.
-- Add real-time project updates over SSE for multi-user task boards.
-- Add more frontend tests around task board mutations, modal flows, and drag-and-drop behavior.
-- Add stronger backend integration test isolation with ephemeral per-test databases.
-- Add rate limiting and refresh-token support for a more production-complete auth story.
+The assignment baseline is implemented. The next work is tracked as checklist phases in [plans/taskflow-implementation.md](plans/taskflow-implementation.md), with product direction in [docs/taskflow-prd.md](docs/taskflow-prd.md) and detailed collaboration decisions in [docs/design-decisions.md](docs/design-decisions.md).
 
-## 8. Running Tests
+Near-term roadmap:
+
+- Workspace, membership, invite, and role model
+- Durable project event stream plus transactional outbox
+- Redis and separate WebSocket collaboration gateway
+- Realtime board subscriptions, replay, reconnect, and cross-gateway fanout
+- Server-owned board ranking for drag/status sync
+- Collaborative Markdown task descriptions backed by CRDT snapshots and update logs
+- Realtime comments, notifications, search/indexing, attachments, and workspace analytics rollups
+- Redis-backed rate limiting for REST and collaboration traffic
+- Expanded observability for API, worker, Redis, collab gateway, outbox lag, replay behavior, and WebSocket health
+
+## 9. Running Tests
 
 Frontend:
 
@@ -708,20 +770,21 @@ cd frontend && npm run build
 cd frontend && npm run lint
 ```
 
-## 9. Repository Layout
+## 10. Repository Layout
 
 ```text
 backend/                 Go API, migrations, seeds, Dockerfile
 frontend/                React app and frontend Dockerfile
 ops/prometheus/          Prometheus scrape configuration
 ops/grafana/             Grafana provisioning and dashboard JSON
-docs/                    PRD and supporting documentation
+docs/                    PRD, design decisions, and supporting documentation
 plans/                   Checklist-based implementation plans
 docker-compose.yml       Local orchestration for the full stack
 TASK.md                  Assignment requirements
 ```
 
-## 10. Saved Planning Docs
+## 11. Saved Planning Docs
 
 - PRD: [docs/taskflow-prd.md](docs/taskflow-prd.md)
+- Design decisions: [docs/design-decisions.md](docs/design-decisions.md)
 - Implementation plan: [plans/taskflow-implementation.md](plans/taskflow-implementation.md)
