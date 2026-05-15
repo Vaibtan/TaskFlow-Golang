@@ -7,8 +7,86 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 )
+
+func TestTaskDeleteEventUsesLatestCommittedSnapshot(t *testing.T) {
+	server := newTestServer(t)
+	pool := openTestPool(t)
+
+	ownerToken := loginSeedUser(t, server)
+	projectID := createProject(t, server, ownerToken, "Delete Snapshot Project")
+	taskID := createTask(t, server, ownerToken, projectID, "Original Title", "test@example.com")
+
+	// Hold an uncommitted update on the task row so the delete must observe
+	// it (the row is locked) before building the task.deleted event.
+	lockCtx := context.Background()
+	lockTx, err := pool.Begin(lockCtx)
+	if err != nil {
+		t.Fatalf("begin lock tx: %v", err)
+	}
+	defer lockTx.Rollback(lockCtx)
+
+	if _, err := lockTx.Exec(lockCtx, `
+		update tasks set title = 'Updated Title', updated_at = now() where id = $1
+	`, taskID); err != nil {
+		t.Fatalf("update task under lock: %v", err)
+	}
+
+	recorderCh := make(chan *httptest.ResponseRecorder, 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		req := httptest.NewRequest(http.MethodDelete, server.URL+"/tasks/"+taskID, nil)
+		req.Header.Set("Authorization", "Bearer "+ownerToken)
+		recorder := httptest.NewRecorder()
+		server.Config.Handler.ServeHTTP(recorder, req)
+		recorderCh <- recorder
+	}()
+
+	// Deterministically wait until the delete's SELECT ... FOR UPDATE is
+	// actually blocked on the row lock, rather than assuming via a sleep.
+	waitForLockWaiter(t, pool, "for update of t")
+	if err := lockTx.Commit(lockCtx); err != nil {
+		t.Fatalf("commit lock tx: %v", err)
+	}
+
+	wg.Wait()
+	recorder := <-recorderCh
+	if recorder.Code != http.StatusNoContent {
+		t.Fatalf("expected delete 204, got %d: %s", recorder.Code, recorder.Body.String())
+	}
+
+	eventsRecorder := doJSONRequest(t, server, http.MethodGet, "/projects/"+projectID+"/events", ownerToken, nil)
+	var response struct {
+		Events []struct {
+			EventType string         `json:"event_type"`
+			Payload   map[string]any `json:"payload"`
+		} `json:"events"`
+	}
+	if err := json.Unmarshal(eventsRecorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("unmarshal events: %v", err)
+	}
+
+	var deleted *struct {
+		EventType string         `json:"event_type"`
+		Payload   map[string]any `json:"payload"`
+	}
+	for i := range response.Events {
+		if response.Events[i].EventType == "task.deleted" {
+			deleted = &response.Events[i]
+		}
+	}
+	if deleted == nil {
+		t.Fatalf("expected a task.deleted event, got %+v", response.Events)
+	}
+	if deleted.Payload["title"] != "Updated Title" {
+		t.Fatalf("task.deleted event used a stale snapshot: expected title 'Updated Title', got %v", deleted.Payload["title"])
+	}
+}
 
 func TestTaskCreateEmitsProjectEventAndKeepsTaskEvents(t *testing.T) {
 	server := newTestServer(t)
@@ -254,6 +332,40 @@ func TestMembershipChangesWriteOutboxEvents(t *testing.T) {
 	}
 	if inviteCreated != 1 {
 		t.Fatalf("expected 1 workspace.invite_created outbox event, got %d", inviteCreated)
+	}
+}
+
+func TestProjectEventsLatestSequenceReflectsTrueTipOnPartialPages(t *testing.T) {
+	server := newTestServer(t)
+
+	ownerToken := loginSeedUser(t, server)
+	projectID := createProject(t, server, ownerToken, "Latest Seq Project")
+	for i := 0; i < 3; i++ {
+		_ = createTask(t, server, ownerToken, projectID, "Task", "test@example.com")
+	}
+
+	partial := doJSONRequest(t, server, http.MethodGet, "/projects/"+projectID+"/events?limit=2", ownerToken, nil)
+	var partialResp struct {
+		Events []struct {
+			Sequence int64 `json:"sequence"`
+		} `json:"events"`
+		Meta struct {
+			Count          int   `json:"count"`
+			LatestSequence int64 `json:"latest_sequence"`
+		} `json:"meta"`
+	}
+	if err := json.Unmarshal(partial.Body.Bytes(), &partialResp); err != nil {
+		t.Fatalf("unmarshal partial: %v", err)
+	}
+	if partialResp.Meta.Count != 2 {
+		t.Fatalf("expected 2 events on partial page, got %d", partialResp.Meta.Count)
+	}
+	maxReturned := partialResp.Events[len(partialResp.Events)-1].Sequence
+	if partialResp.Meta.LatestSequence < maxReturned {
+		t.Fatalf("invariant violated: latest_sequence %d < max returned %d", partialResp.Meta.LatestSequence, maxReturned)
+	}
+	if partialResp.Meta.LatestSequence != 3 {
+		t.Fatalf("expected latest_sequence to reflect true tip 3 even on a partial page, got %d", partialResp.Meta.LatestSequence)
 	}
 }
 

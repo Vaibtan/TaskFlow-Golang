@@ -11,6 +11,7 @@ import (
 
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/auth"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/events"
+	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/dbtx"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/httpx"
 	platformmetrics "github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/metrics"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/workspaces"
@@ -185,38 +186,23 @@ func (s *Service) Create(ctx context.Context, identity auth.Identity, req Upsert
 		return Project{}, err
 	}
 
-	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		return Project{}, err
-	}
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback(ctx)
+	project, err = dbtx.InTx(ctx, s.db, func(tx pgx.Tx) (Project, error) {
+		var created Project
+		if e := tx.QueryRow(ctx, `
+			insert into projects (name, description, owner_id, workspace_id)
+			values ($1, nullif($2, ''), $3, $4)
+			returning id, name, coalesce(description, ''), owner_id, workspace_id, created_at
+		`, strings.TrimSpace(req.Name), strings.TrimSpace(req.Description), identity.UserID, workspaceID).
+			Scan(&created.ID, &created.Name, &created.Description, &created.OwnerID, &created.WorkspaceID, &created.CreatedAt); e != nil {
+			return Project{}, e
 		}
-	}()
 
-	if err = tx.QueryRow(ctx, `
-		insert into projects (name, description, owner_id, workspace_id)
-		values ($1, nullif($2, ''), $3, $4)
-		returning id, name, coalesce(description, ''), owner_id, workspace_id, created_at
-	`, strings.TrimSpace(req.Name), strings.TrimSpace(req.Description), identity.UserID, workspaceID).
-		Scan(&project.ID, &project.Name, &project.Description, &project.OwnerID, &project.WorkspaceID, &project.CreatedAt); err != nil {
-		return Project{}, err
-	}
-
-	if err = events.RecordOutboxOnly(ctx, tx, events.AggregateProject, project.ID, "project.created", map[string]any{
-		"project_id":   project.ID.String(),
-		"name":         project.Name,
-		"workspace_id": project.WorkspaceID.String(),
-		"owner_id":     project.OwnerID.String(),
-	}); err != nil {
-		return Project{}, err
-	}
-
-	if err = tx.Commit(ctx); err != nil {
-		return Project{}, err
-	}
-	return project, nil
+		if e := events.RecordOutbox(ctx, tx, events.ProjectCreated(created.ID, created.WorkspaceID, created.OwnerID, created.Name)); e != nil {
+			return Project{}, e
+		}
+		return created, nil
+	})
+	return project, err
 }
 
 func (s *Service) Detail(ctx context.Context, identity auth.Identity, projectID uuid.UUID) (ProjectDetail, error) {
@@ -288,43 +274,24 @@ func (s *Service) Update(ctx context.Context, identity auth.Identity, projectID 
 		return Project{}, httpx.ValidationError(fields)
 	}
 
-	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		return Project{}, err
-	}
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback(ctx)
+	project, err = dbtx.InTx(ctx, s.db, func(tx pgx.Tx) (Project, error) {
+		var updated Project
+		if e := tx.QueryRow(ctx, `
+			update projects
+			set name = $2, description = nullif($3, '')
+			where id = $1
+			returning id, name, coalesce(description, ''), owner_id, workspace_id, created_at
+		`, projectID, strings.TrimSpace(req.Name), strings.TrimSpace(req.Description)).
+			Scan(&updated.ID, &updated.Name, &updated.Description, &updated.OwnerID, &updated.WorkspaceID, &updated.CreatedAt); e != nil {
+			return Project{}, e
 		}
-	}()
 
-	if err = tx.QueryRow(ctx, `
-		update projects
-		set name = $2, description = nullif($3, '')
-		where id = $1
-		returning id, name, coalesce(description, ''), owner_id, workspace_id, created_at
-	`, projectID, strings.TrimSpace(req.Name), strings.TrimSpace(req.Description)).
-		Scan(&project.ID, &project.Name, &project.Description, &project.OwnerID, &project.WorkspaceID, &project.CreatedAt); err != nil {
-		return Project{}, err
-	}
-
-	if _, _, err = events.RecordProjectEvent(ctx, tx, events.ProjectEvent{
-		ProjectID: project.ID,
-		Type:      "project.updated",
-		ActorID:   &identity.UserID,
-		Payload: map[string]any{
-			"project_id":  project.ID.String(),
-			"name":        project.Name,
-			"description": project.Description,
-		},
-	}); err != nil {
-		return Project{}, err
-	}
-
-	if err = tx.Commit(ctx); err != nil {
-		return Project{}, err
-	}
-	return project, nil
+		if _, _, e := events.RecordProjectEvent(ctx, tx, events.ProjectUpdated(updated.ID, identity.UserID, updated.Name, updated.Description)); e != nil {
+			return Project{}, e
+		}
+		return updated, nil
+	})
+	return project, err
 }
 
 func (s *Service) Delete(ctx context.Context, identity auth.Identity, projectID uuid.UUID) (err error) {
@@ -340,35 +307,20 @@ func (s *Service) Delete(ctx context.Context, identity auth.Identity, projectID 
 		return httpx.ForbiddenError()
 	}
 
-	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback(ctx)
+	return dbtx.WithTx(ctx, s.db, func(tx pgx.Tx) error {
+		commandTag, e := tx.Exec(ctx, `delete from projects where id = $1`, projectID)
+		if e != nil {
+			return e
 		}
-	}()
+		if commandTag.RowsAffected() == 0 {
+			return httpx.NotFoundError()
+		}
 
-	commandTag, err := tx.Exec(ctx, `delete from projects where id = $1`, projectID)
-	if err != nil {
-		return err
-	}
-	if commandTag.RowsAffected() == 0 {
-		return httpx.NotFoundError()
-	}
-
-	// project.deleted goes to the outbox (not project_events): the
-	// project_events stream is FK-scoped to the project and would be
-	// cascade-deleted with it, so a relayable outbox record is correct.
-	if err = events.RecordOutboxOnly(ctx, tx, events.AggregateProject, projectID, "project.deleted", map[string]any{
-		"project_id":   projectID.String(),
-		"workspace_id": project.WorkspaceID.String(),
-	}); err != nil {
-		return err
-	}
-
-	return tx.Commit(ctx)
+		// project.deleted goes to the outbox (not project_events): the
+		// project_events stream is FK-scoped to the project and would be
+		// cascade-deleted with it, so a relayable outbox record is correct.
+		return events.RecordOutbox(ctx, tx, events.ProjectDeleted(projectID, project.WorkspaceID))
+	})
 }
 
 func (s *Service) Stats(ctx context.Context, identity auth.Identity, projectID uuid.UUID) (StatsResponse, error) {
@@ -634,13 +586,10 @@ func (s *Service) Events(ctx context.Context, identity auth.Identity, projectID 
 		return EventsResponse{}, err
 	}
 
-	var latest int64
-	if err := s.db.QueryRow(ctx, `
-		select coalesce(max(sequence), 0) from project_events where project_id = $1
-	`, projectID).Scan(&latest); err != nil {
-		return EventsResponse{}, err
-	}
-
+	// Read the event page first, then the latest sequence. Because the
+	// per-project sequence is monotonic, a concurrent insert between the
+	// two reads can only raise the latest value, so the invariant
+	// latest_sequence >= max(returned sequence) always holds.
 	rows, err := s.db.Query(ctx, `
 		select id, sequence, event_type, actor_id, payload, occurred_at
 		from project_events
@@ -654,6 +603,7 @@ func (s *Service) Events(ctx context.Context, identity auth.Identity, projectID 
 	defer rows.Close()
 
 	items := make([]ProjectEventItem, 0)
+	var maxReturned int64
 	for rows.Next() {
 		var item ProjectEventItem
 		if err := rows.Scan(
@@ -666,10 +616,23 @@ func (s *Service) Events(ctx context.Context, identity auth.Identity, projectID 
 		); err != nil {
 			return EventsResponse{}, err
 		}
+		if item.Sequence > maxReturned {
+			maxReturned = item.Sequence
+		}
 		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {
 		return EventsResponse{}, err
+	}
+
+	var latest int64
+	if err := s.db.QueryRow(ctx, `
+		select coalesce(max(sequence), 0) from project_events where project_id = $1
+	`, projectID).Scan(&latest); err != nil {
+		return EventsResponse{}, err
+	}
+	if latest < maxReturned {
+		latest = maxReturned
 	}
 
 	return EventsResponse{

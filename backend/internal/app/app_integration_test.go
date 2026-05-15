@@ -737,6 +737,33 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
+// waitForLockWaiter blocks until some backend (other than the probe) is
+// actively waiting on a lock while running a query matching fragment.
+// This replaces sleep-based timing assumptions in concurrency tests.
+func waitForLockWaiter(t *testing.T, pool *pgxpool.Pool, fragment string) {
+	t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		var count int
+		if err := pool.QueryRow(context.Background(), `
+			select count(*) from pg_stat_activity
+			where datname = current_database()
+			  and pid <> pg_backend_pid()
+			  and wait_event_type = 'Lock'
+			  and state = 'active'
+			  and query ilike '%' || $1 || '%'
+		`, fragment).Scan(&count); err != nil {
+			t.Fatalf("probe pg_stat_activity: %v", err)
+		}
+		if count > 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for a backend blocked on a lock matching %q", fragment)
+}
+
 func lookupUserIDInDB(t *testing.T, email string) uuid.UUID {
 	t.Helper()
 

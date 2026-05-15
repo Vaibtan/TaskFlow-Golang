@@ -13,6 +13,7 @@ import (
 
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/auth"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/events"
+	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/dbtx"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/httpx"
 )
 
@@ -260,49 +261,33 @@ func (s *Service) AddMember(ctx context.Context, identity auth.Identity, workspa
 		return Member{}, httpx.ValidationError(map[string]string{"email": "is the workspace owner"})
 	}
 
-	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		return Member{}, err
-	}
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback(ctx)
+	return dbtx.InTx(ctx, s.db, func(tx pgx.Tx) (Member, error) {
+		// The write is gated on the caller still holding a manager role
+		// within the same statement, so a concurrent demotion after
+		// requireManager cannot slip through (TOCTOU). No rows => the
+		// caller is no longer a manager.
+		scanErr := tx.QueryRow(ctx, `
+			insert into workspace_members (workspace_id, user_id, role)
+			select $1, $2, $3
+			where exists (
+				select 1 from workspace_members cm
+				where cm.workspace_id = $1 and cm.user_id = $4 and cm.role in ('owner', 'admin')
+			)
+			on conflict (workspace_id, user_id) do update set role = excluded.role
+			returning role, created_at
+		`, workspaceID, member.UserID, targetRole, identity.UserID).Scan(&member.Role, &member.CreatedAt)
+		if errors.Is(scanErr, pgx.ErrNoRows) {
+			return Member{}, httpx.ForbiddenError()
 		}
-	}()
+		if scanErr != nil {
+			return Member{}, scanErr
+		}
 
-	// The write is gated on the caller still holding a manager role within
-	// the same statement, so a concurrent demotion after requireManager
-	// cannot slip through (TOCTOU). No rows => caller is no longer a manager.
-	err = tx.QueryRow(ctx, `
-		insert into workspace_members (workspace_id, user_id, role)
-		select $1, $2, $3
-		where exists (
-			select 1 from workspace_members cm
-			where cm.workspace_id = $1 and cm.user_id = $4 and cm.role in ('owner', 'admin')
-		)
-		on conflict (workspace_id, user_id) do update set role = excluded.role
-		returning role, created_at
-	`, workspaceID, member.UserID, targetRole, identity.UserID).Scan(&member.Role, &member.CreatedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Member{}, httpx.ForbiddenError()
-	}
-	if err != nil {
-		return Member{}, err
-	}
-
-	if err = events.RecordOutboxOnly(ctx, tx, events.AggregateWorkspace, workspaceID, "workspace.member_added", map[string]any{
-		"workspace_id": workspaceID.String(),
-		"user_id":      member.UserID.String(),
-		"email":        member.Email,
-		"role":         member.Role,
-	}); err != nil {
-		return Member{}, err
-	}
-
-	if err = tx.Commit(ctx); err != nil {
-		return Member{}, err
-	}
-	return member, nil
+		if e := events.RecordOutbox(ctx, tx, events.WorkspaceMemberAdded(workspaceID, member.UserID, member.Email, member.Role)); e != nil {
+			return Member{}, e
+		}
+		return member, nil
+	})
 }
 
 func (s *Service) requireManager(ctx context.Context, workspaceID, userID uuid.UUID) error {
@@ -346,57 +331,40 @@ func (s *Service) CreateInvite(ctx context.Context, identity auth.Identity, work
 		return Invite{}, httpx.ValidationError(map[string]string{"email": "already a registered user; add as a member instead"})
 	}
 
-	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		return Invite{}, err
-	}
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback(ctx)
-		}
-	}()
-
-	// Gated on the caller still holding a manager role in the same
-	// statement so a concurrent demotion cannot slip past requireManager.
-	var invite Invite
-	err = tx.QueryRow(ctx, `
-		insert into workspace_invites (workspace_id, email, role, invited_by, status)
-		select $1, $2, $3, $4, 'pending'
-		where exists (
-			select 1 from workspace_members cm
-			where cm.workspace_id = $1 and cm.user_id = $4 and cm.role in ('owner', 'admin')
+	return dbtx.InTx(ctx, s.db, func(tx pgx.Tx) (Invite, error) {
+		// Gated on the caller still holding a manager role in the same
+		// statement so a concurrent demotion cannot slip past requireManager.
+		var invite Invite
+		scanErr := tx.QueryRow(ctx, `
+			insert into workspace_invites (workspace_id, email, role, invited_by, status)
+			select $1, $2, $3, $4, 'pending'
+			where exists (
+				select 1 from workspace_members cm
+				where cm.workspace_id = $1 and cm.user_id = $4 and cm.role in ('owner', 'admin')
+			)
+			on conflict (workspace_id, email)
+			do update set role = excluded.role, invited_by = excluded.invited_by, status = 'pending'
+			returning id, email, role, status, invited_by, created_at
+		`, workspaceID, email, role, identity.UserID).Scan(
+			&invite.ID,
+			&invite.Email,
+			&invite.Role,
+			&invite.Status,
+			&invite.InvitedBy,
+			&invite.CreatedAt,
 		)
-		on conflict (workspace_id, email)
-		do update set role = excluded.role, invited_by = excluded.invited_by, status = 'pending'
-		returning id, email, role, status, invited_by, created_at
-	`, workspaceID, email, role, identity.UserID).Scan(
-		&invite.ID,
-		&invite.Email,
-		&invite.Role,
-		&invite.Status,
-		&invite.InvitedBy,
-		&invite.CreatedAt,
-	)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Invite{}, httpx.ForbiddenError()
-	}
-	if err != nil {
-		return Invite{}, err
-	}
+		if errors.Is(scanErr, pgx.ErrNoRows) {
+			return Invite{}, httpx.ForbiddenError()
+		}
+		if scanErr != nil {
+			return Invite{}, scanErr
+		}
 
-	if err = events.RecordOutboxOnly(ctx, tx, events.AggregateWorkspace, workspaceID, "workspace.invite_created", map[string]any{
-		"workspace_id": workspaceID.String(),
-		"invite_id":    invite.ID.String(),
-		"email":        invite.Email,
-		"role":         invite.Role,
-	}); err != nil {
-		return Invite{}, err
-	}
-
-	if err = tx.Commit(ctx); err != nil {
-		return Invite{}, err
-	}
-	return invite, nil
+		if e := events.RecordOutbox(ctx, tx, events.WorkspaceInviteCreated(workspaceID, invite.ID, invite.Email, invite.Role)); e != nil {
+			return Invite{}, e
+		}
+		return invite, nil
+	})
 }
 
 func (s *Service) ListInvites(ctx context.Context, identity auth.Identity, workspaceID uuid.UUID) ([]Invite, error) {
