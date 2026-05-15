@@ -2,6 +2,7 @@ package projects
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -9,8 +10,10 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/auth"
+	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/events"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/httpx"
 	platformmetrics "github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/metrics"
+	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/workspaces"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -25,6 +28,7 @@ type Project struct {
 	Name        string    `json:"name"`
 	Description string    `json:"description,omitempty"`
 	OwnerID     uuid.UUID `json:"owner_id"`
+	WorkspaceID uuid.UUID `json:"workspace_id"`
 	CreatedAt   time.Time `json:"created_at"`
 }
 
@@ -47,6 +51,7 @@ type ProjectDetail struct {
 	Name        string        `json:"name"`
 	Description string        `json:"description,omitempty"`
 	OwnerID     uuid.UUID     `json:"owner_id"`
+	WorkspaceID uuid.UUID     `json:"workspace_id"`
 	CreatedAt   time.Time     `json:"created_at"`
 	Tasks       []TaskSummary `json:"tasks"`
 }
@@ -63,8 +68,9 @@ type ListResponse struct {
 }
 
 type UpsertRequest struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
+	Name        string  `json:"name"`
+	Description string  `json:"description"`
+	WorkspaceID *string `json:"workspace_id"`
 }
 
 type StatsResponse struct {
@@ -132,6 +138,7 @@ func (s *Service) List(ctx context.Context, identity auth.Identity, page, limit 
 		select count(*)
 		from projects p
 		where p.owner_id = $1
+		   or exists(select 1 from workspace_members m where m.workspace_id = p.workspace_id and m.user_id = $1)
 		   or exists(select 1 from tasks t where t.project_id = p.id and t.assignee_id = $1)
 	`, identity.UserID).Scan(&total)
 	if err != nil {
@@ -139,9 +146,10 @@ func (s *Service) List(ctx context.Context, identity auth.Identity, page, limit 
 	}
 
 	rows, err := s.db.Query(ctx, `
-		select p.id, p.name, coalesce(p.description, ''), p.owner_id, p.created_at
+		select p.id, p.name, coalesce(p.description, ''), p.owner_id, p.workspace_id, p.created_at
 		from projects p
 		where p.owner_id = $1
+		   or exists(select 1 from workspace_members m where m.workspace_id = p.workspace_id and m.user_id = $1)
 		   or exists(select 1 from tasks t where t.project_id = p.id and t.assignee_id = $1)
 		order by p.created_at desc, p.id desc
 		limit $2 offset $3
@@ -154,7 +162,7 @@ func (s *Service) List(ctx context.Context, identity auth.Identity, page, limit 
 	projects := make([]Project, 0)
 	for rows.Next() {
 		var project Project
-		if err := rows.Scan(&project.ID, &project.Name, &project.Description, &project.OwnerID, &project.CreatedAt); err != nil {
+		if err := rows.Scan(&project.ID, &project.Name, &project.Description, &project.OwnerID, &project.WorkspaceID, &project.CreatedAt); err != nil {
 			return nil, 0, err
 		}
 		projects = append(projects, project)
@@ -172,13 +180,43 @@ func (s *Service) Create(ctx context.Context, identity auth.Identity, req Upsert
 		return Project{}, httpx.ValidationError(fields)
 	}
 
-	err = s.db.QueryRow(ctx, `
-		insert into projects (name, description, owner_id)
-		values ($1, nullif($2, ''), $3)
-		returning id, name, coalesce(description, ''), owner_id, created_at
-	`, strings.TrimSpace(req.Name), strings.TrimSpace(req.Description), identity.UserID).
-		Scan(&project.ID, &project.Name, &project.Description, &project.OwnerID, &project.CreatedAt)
-	return project, err
+	workspaceID, err := s.resolveWorkspace(ctx, identity, req.WorkspaceID)
+	if err != nil {
+		return Project{}, err
+	}
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return Project{}, err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+
+	if err = tx.QueryRow(ctx, `
+		insert into projects (name, description, owner_id, workspace_id)
+		values ($1, nullif($2, ''), $3, $4)
+		returning id, name, coalesce(description, ''), owner_id, workspace_id, created_at
+	`, strings.TrimSpace(req.Name), strings.TrimSpace(req.Description), identity.UserID, workspaceID).
+		Scan(&project.ID, &project.Name, &project.Description, &project.OwnerID, &project.WorkspaceID, &project.CreatedAt); err != nil {
+		return Project{}, err
+	}
+
+	if err = events.RecordOutboxOnly(ctx, tx, events.AggregateProject, project.ID, "project.created", map[string]any{
+		"project_id":   project.ID.String(),
+		"name":         project.Name,
+		"workspace_id": project.WorkspaceID.String(),
+		"owner_id":     project.OwnerID.String(),
+	}); err != nil {
+		return Project{}, err
+	}
+
+	if err = tx.Commit(ctx); err != nil {
+		return Project{}, err
+	}
+	return project, nil
 }
 
 func (s *Service) Detail(ctx context.Context, identity auth.Identity, projectID uuid.UUID) (ProjectDetail, error) {
@@ -228,6 +266,7 @@ func (s *Service) Detail(ctx context.Context, identity auth.Identity, projectID 
 		Name:        project.Name,
 		Description: project.Description,
 		OwnerID:     project.OwnerID,
+		WorkspaceID: project.WorkspaceID,
 		CreatedAt:   project.CreatedAt,
 		Tasks:       tasks,
 	}, rows.Err()
@@ -249,14 +288,43 @@ func (s *Service) Update(ctx context.Context, identity auth.Identity, projectID 
 		return Project{}, httpx.ValidationError(fields)
 	}
 
-	err = s.db.QueryRow(ctx, `
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return Project{}, err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+
+	if err = tx.QueryRow(ctx, `
 		update projects
 		set name = $2, description = nullif($3, '')
 		where id = $1
-		returning id, name, coalesce(description, ''), owner_id, created_at
+		returning id, name, coalesce(description, ''), owner_id, workspace_id, created_at
 	`, projectID, strings.TrimSpace(req.Name), strings.TrimSpace(req.Description)).
-		Scan(&project.ID, &project.Name, &project.Description, &project.OwnerID, &project.CreatedAt)
-	return project, err
+		Scan(&project.ID, &project.Name, &project.Description, &project.OwnerID, &project.WorkspaceID, &project.CreatedAt); err != nil {
+		return Project{}, err
+	}
+
+	if _, _, err = events.RecordProjectEvent(ctx, tx, events.ProjectEvent{
+		ProjectID: project.ID,
+		Type:      "project.updated",
+		ActorID:   &identity.UserID,
+		Payload: map[string]any{
+			"project_id":  project.ID.String(),
+			"name":        project.Name,
+			"description": project.Description,
+		},
+	}); err != nil {
+		return Project{}, err
+	}
+
+	if err = tx.Commit(ctx); err != nil {
+		return Project{}, err
+	}
+	return project, nil
 }
 
 func (s *Service) Delete(ctx context.Context, identity auth.Identity, projectID uuid.UUID) (err error) {
@@ -272,14 +340,35 @@ func (s *Service) Delete(ctx context.Context, identity auth.Identity, projectID 
 		return httpx.ForbiddenError()
 	}
 
-	commandTag, err := s.db.Exec(ctx, `delete from projects where id = $1`, projectID)
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+
+	commandTag, err := tx.Exec(ctx, `delete from projects where id = $1`, projectID)
 	if err != nil {
 		return err
 	}
 	if commandTag.RowsAffected() == 0 {
 		return httpx.NotFoundError()
 	}
-	return nil
+
+	// project.deleted goes to the outbox (not project_events): the
+	// project_events stream is FK-scoped to the project and would be
+	// cascade-deleted with it, so a relayable outbox record is correct.
+	if err = events.RecordOutboxOnly(ctx, tx, events.AggregateProject, projectID, "project.deleted", map[string]any{
+		"project_id":   projectID.String(),
+		"workspace_id": project.WorkspaceID.String(),
+	}); err != nil {
+		return err
+	}
+
+	return tx.Commit(ctx)
 }
 
 func (s *Service) Stats(ctx context.Context, identity auth.Identity, projectID uuid.UUID) (StatsResponse, error) {
@@ -480,14 +569,125 @@ func (s *Service) Insights(ctx context.Context, identity auth.Identity, projectI
 	return response, nil
 }
 
+// resolveWorkspace returns the workspace a new project should belong to.
+// When no workspace is supplied it defaults to the caller's personal
+// workspace. An explicit workspace requires the caller to be an
+// owner/admin/member of it; viewers and non-members cannot create projects.
+func (s *Service) resolveWorkspace(ctx context.Context, identity auth.Identity, rawWorkspaceID *string) (uuid.UUID, error) {
+	if rawWorkspaceID == nil || strings.TrimSpace(*rawWorkspaceID) == "" {
+		return workspaces.EnsurePersonal(ctx, s.db, identity.UserID)
+	}
+
+	workspaceID, err := uuid.Parse(strings.TrimSpace(*rawWorkspaceID))
+	if err != nil {
+		return uuid.Nil, httpx.ValidationError(map[string]string{"workspace_id": "is invalid"})
+	}
+
+	var exists bool
+	if err := s.db.QueryRow(ctx, `select exists(select 1 from workspaces where id = $1)`, workspaceID).Scan(&exists); err != nil {
+		return uuid.Nil, err
+	}
+	if !exists {
+		return uuid.Nil, httpx.NotFoundError()
+	}
+
+	var allowed bool
+	if err := s.db.QueryRow(ctx, `
+		select exists(
+			select 1 from workspace_members
+			where workspace_id = $1 and user_id = $2 and role in ('owner', 'admin', 'member')
+		)
+	`, workspaceID, identity.UserID).Scan(&allowed); err != nil {
+		return uuid.Nil, err
+	}
+	if !allowed {
+		return uuid.Nil, httpx.ForbiddenError()
+	}
+	return workspaceID, nil
+}
+
+type ProjectEventItem struct {
+	ID         uuid.UUID       `json:"id"`
+	Sequence   int64           `json:"sequence"`
+	EventType  string          `json:"event_type"`
+	ActorID    *uuid.UUID      `json:"actor_id"`
+	Payload    json.RawMessage `json:"payload"`
+	OccurredAt time.Time       `json:"occurred_at"`
+}
+
+type EventsMeta struct {
+	After          int64 `json:"after"`
+	Limit          int   `json:"limit"`
+	Count          int   `json:"count"`
+	LatestSequence int64 `json:"latest_sequence"`
+}
+
+type EventsResponse struct {
+	Events []ProjectEventItem `json:"events"`
+	Meta   EventsMeta         `json:"meta"`
+}
+
+// Events returns the project's durable replay stream after a last-seen
+// sequence, ordered ascending. Access mirrors normal project visibility.
+func (s *Service) Events(ctx context.Context, identity auth.Identity, projectID uuid.UUID, after int64, limit int) (EventsResponse, error) {
+	if _, err := s.loadProject(ctx, identity, projectID); err != nil {
+		return EventsResponse{}, err
+	}
+
+	var latest int64
+	if err := s.db.QueryRow(ctx, `
+		select coalesce(max(sequence), 0) from project_events where project_id = $1
+	`, projectID).Scan(&latest); err != nil {
+		return EventsResponse{}, err
+	}
+
+	rows, err := s.db.Query(ctx, `
+		select id, sequence, event_type, actor_id, payload, occurred_at
+		from project_events
+		where project_id = $1 and sequence > $2
+		order by sequence asc
+		limit $3
+	`, projectID, after, limit)
+	if err != nil {
+		return EventsResponse{}, err
+	}
+	defer rows.Close()
+
+	items := make([]ProjectEventItem, 0)
+	for rows.Next() {
+		var item ProjectEventItem
+		if err := rows.Scan(
+			&item.ID,
+			&item.Sequence,
+			&item.EventType,
+			&item.ActorID,
+			&item.Payload,
+			&item.OccurredAt,
+		); err != nil {
+			return EventsResponse{}, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return EventsResponse{}, err
+	}
+
+	return EventsResponse{
+		Events: items,
+		Meta:   EventsMeta{After: after, Limit: limit, Count: len(items), LatestSequence: latest},
+	}, nil
+}
+
 func (s *Service) loadProject(ctx context.Context, identity auth.Identity, projectID uuid.UUID) (Project, error) {
 	var (
 		project   Project
 		isVisible bool
 	)
 	err := s.db.QueryRow(ctx, `
-		select p.id, p.name, coalesce(p.description, ''), p.owner_id, p.created_at,
-		       (p.owner_id = $2 or exists(select 1 from tasks t where t.project_id = p.id and t.assignee_id = $2))
+		select p.id, p.name, coalesce(p.description, ''), p.owner_id, p.workspace_id, p.created_at,
+		       (p.owner_id = $2
+		        or exists(select 1 from workspace_members m where m.workspace_id = p.workspace_id and m.user_id = $2)
+		        or exists(select 1 from tasks t where t.project_id = p.id and t.assignee_id = $2))
 		from projects p
 		where p.id = $1
 	`, projectID, identity.UserID).Scan(
@@ -495,6 +695,7 @@ func (s *Service) loadProject(ctx context.Context, identity auth.Identity, proje
 		&project.Name,
 		&project.Description,
 		&project.OwnerID,
+		&project.WorkspaceID,
 		&project.CreatedAt,
 		&isVisible,
 	)

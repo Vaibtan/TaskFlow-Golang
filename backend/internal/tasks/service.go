@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/auth"
+	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/events"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/httpx"
 	platformmetrics "github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/metrics"
 	"github.com/jackc/pgx/v5"
@@ -146,6 +147,9 @@ func (s *Service) Create(ctx context.Context, identity auth.Identity, projectID 
 	if err := s.ensureProjectAccess(ctx, identity, projectID); err != nil {
 		return Task{}, err
 	}
+	if err := s.ensureProjectWriteAccess(ctx, identity, projectID); err != nil {
+		return Task{}, err
+	}
 
 	if fields := validateCreate(req); len(fields) > 0 {
 		return Task{}, httpx.ValidationError(fields)
@@ -204,6 +208,15 @@ func (s *Service) Create(ctx context.Context, identity auth.Identity, projectID 
 		ToAssigneeID: task.AssigneeID,
 		TaskTitle:    task.Title,
 		OccurredAt:   task.CreatedAt,
+	}); err != nil {
+		return Task{}, err
+	}
+
+	if _, _, err = events.RecordProjectEvent(ctx, tx, events.ProjectEvent{
+		ProjectID: projectID,
+		Type:      "task.created",
+		ActorID:   &identity.UserID,
+		Payload:   taskEventPayload(task),
 	}); err != nil {
 		return Task{}, err
 	}
@@ -350,6 +363,15 @@ func (s *Service) Update(ctx context.Context, identity auth.Identity, taskID uui
 		}
 	}
 
+	if _, _, err = events.RecordProjectEvent(ctx, tx, events.ProjectEvent{
+		ProjectID: task.ProjectID,
+		Type:      "task.updated",
+		ActorID:   &identity.UserID,
+		Payload:   taskEventPayload(task),
+	}); err != nil {
+		return Task{}, err
+	}
+
 	err = tx.Commit(ctx)
 	return task, err
 }
@@ -393,6 +415,19 @@ func (s *Service) Delete(ctx context.Context, identity auth.Identity, taskID uui
 	if commandTag.RowsAffected() == 0 {
 		return httpx.NotFoundError()
 	}
+
+	if _, _, err = events.RecordProjectEvent(ctx, tx, events.ProjectEvent{
+		ProjectID: task.ProjectID,
+		Type:      "task.deleted",
+		ActorID:   &identity.UserID,
+		Payload: map[string]any{
+			"task_id": task.ID.String(),
+			"title":   task.Title,
+		},
+	}); err != nil {
+		return err
+	}
+
 	err = tx.Commit(ctx)
 	return err
 }
@@ -414,7 +449,9 @@ func (s *Service) ensureProjectAccess(ctx context.Context, identity auth.Identit
 			select 1
 			from projects p
 			where p.id = $1 and (
-				p.owner_id = $2 or exists(select 1 from tasks t where t.project_id = p.id and t.assignee_id = $2)
+				p.owner_id = $2
+				or exists(select 1 from workspace_members m where m.workspace_id = p.workspace_id and m.user_id = $2)
+				or exists(select 1 from tasks t where t.project_id = p.id and t.assignee_id = $2)
 			)
 		)
 	`, projectID, identity.UserID).Scan(&allowed); err != nil {
@@ -424,6 +461,57 @@ func (s *Service) ensureProjectAccess(ctx context.Context, identity auth.Identit
 		return httpx.ForbiddenError()
 	}
 	return nil
+}
+
+// ensureProjectWriteAccess enforces that workspace viewers are read-only.
+// Explicit workspace membership is authoritative: owner/admin/member may
+// create tasks, while a viewer may not even if they are also a task
+// assignee. Only users with no workspace membership fall back to the legacy
+// project-owner / task-assignee create path so existing flows are preserved.
+func (s *Service) ensureProjectWriteAccess(ctx context.Context, identity auth.Identity, projectID uuid.UUID) error {
+	var canWrite bool
+	if err := s.db.QueryRow(ctx, `
+		select (
+			p.owner_id = $2
+			or case
+				when exists(select 1 from workspace_members m where m.workspace_id = p.workspace_id and m.user_id = $2)
+				then exists(
+					select 1 from workspace_members m
+					where m.workspace_id = p.workspace_id
+					  and m.user_id = $2
+					  and m.role in ('owner', 'admin', 'member')
+				)
+				else exists(select 1 from tasks t where t.project_id = p.id and t.assignee_id = $2)
+			end
+		)
+		from projects p
+		where p.id = $1
+	`, projectID, identity.UserID).Scan(&canWrite); err != nil {
+		return err
+	}
+	if !canWrite {
+		return httpx.ForbiddenError()
+	}
+	return nil
+}
+
+func taskEventPayload(task Task) map[string]any {
+	var assignee any
+	if task.AssigneeID != nil {
+		assignee = task.AssigneeID.String()
+	}
+	var dueDate any
+	if task.DueDate != nil {
+		dueDate = *task.DueDate
+	}
+	return map[string]any{
+		"task_id":     task.ID.String(),
+		"title":       task.Title,
+		"status":      task.Status,
+		"priority":    task.Priority,
+		"assignee_id": assignee,
+		"due_date":    dueDate,
+	}
 }
 
 func scanTask(scanner interface{ Scan(dest ...any) error }) (Task, error) {

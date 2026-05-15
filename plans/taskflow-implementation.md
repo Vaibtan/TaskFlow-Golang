@@ -236,13 +236,13 @@ Introduce workspaces as the root tenant and permission boundary. Existing projec
 
 ### Acceptance criteria
 
-- [ ] Existing users and seed data are migrated into default workspaces
-- [ ] Projects belong to a workspace
-- [ ] Workspace members support `owner`, `admin`, `member`, and `viewer`
-- [ ] Workspace owner/admin can add an existing user by email
-- [ ] Workspace owner/admin can create a pending invite for an unregistered email
-- [ ] Project/task authorization is workspace-aware and preserves existing valid flows
-- [ ] Docker startup and migrations remain automatic
+- [x] Existing users and seed data are migrated into default workspaces
+- [x] Projects belong to a workspace
+- [x] Workspace members support `owner`, `admin`, `member`, and `viewer`
+- [x] Workspace owner/admin can add an existing user by email
+- [x] Workspace owner/admin can create a pending invite for an unregistered email
+- [x] Project/task authorization is workspace-aware and preserves existing valid flows
+- [x] Docker startup and migrations remain automatic
 
 ---
 
@@ -256,12 +256,12 @@ Create a durable ordered event stream for projects and a transactional outbox fo
 
 ### Acceptance criteria
 
-- [ ] `project_events` or `workspace_events` records committed domain events with per-project sequence numbers
-- [ ] `outbox_events` records relayable events in the same transaction as domain writes
-- [ ] Task create/update/delete emits durable project events
-- [ ] Project/member changes emit durable project or workspace events
-- [ ] Clients can request events after a last-seen sequence
-- [ ] Existing `task_events` remains analytics/activity data, not the realtime replay stream
+- [x] `project_events` or `workspace_events` records committed domain events with per-project sequence numbers
+- [x] `outbox_events` records relayable events in the same transaction as domain writes
+- [x] Task create/update/delete emits durable project events
+- [x] Project/member changes emit durable project or workspace events
+- [x] Clients can request events after a last-seen sequence
+- [x] Existing `task_events` remains analytics/activity data, not the realtime replay stream
 
 ---
 

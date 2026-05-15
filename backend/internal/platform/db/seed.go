@@ -10,8 +10,11 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/workspaces"
 )
 
 type SeedConfig struct {
@@ -52,6 +55,16 @@ func Seed(ctx context.Context, pool *pgxpool.Pool, cfg SeedConfig) error {
 		}
 	}
 
+	parsedUserID, err := uuid.Parse(userID)
+	if err != nil {
+		return fmt.Errorf("parse seed user id: %w", err)
+	}
+
+	workspaceID, err := workspaces.EnsurePersonal(ctx, tx, parsedUserID)
+	if err != nil {
+		return fmt.Errorf("ensure seed workspace: %w", err)
+	}
+
 	seedPath, err := repoRelativePath(filepath.Join("seeds", "seed.sql"))
 	if err != nil {
 		return err
@@ -63,6 +76,7 @@ func Seed(ctx context.Context, pool *pgxpool.Pool, cfg SeedConfig) error {
 	}
 
 	seedStatement := strings.ReplaceAll(string(seedSQL), "{{USER_ID}}", userID)
+	seedStatement = strings.ReplaceAll(seedStatement, "{{WORKSPACE_ID}}", workspaceID.String())
 	if _, err := tx.Exec(ctx, seedStatement); err != nil {
 		return fmt.Errorf("exec seed sql: %w", err)
 	}

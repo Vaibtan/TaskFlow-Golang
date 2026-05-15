@@ -10,8 +10,8 @@ begin
     limit 1;
 
     if seed_project_id is null then
-        insert into projects (name, description, owner_id)
-        values ('Launch Readiness', 'Seeded project for immediate reviewer testing', '{{USER_ID}}')
+        insert into projects (name, description, owner_id, workspace_id)
+        values ('Launch Readiness', 'Seeded project for immediate reviewer testing', '{{USER_ID}}', '{{WORKSPACE_ID}}')
         returning id into seed_project_id;
     end if;
 

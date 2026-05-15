@@ -349,16 +349,17 @@ func TestProjectsPaginationUsesStableOrderForSameTimestamp(t *testing.T) {
 	userToken := registerUser(t, server, userEmail)
 	userID := lookupUserIDInDB(t, userEmail)
 	pool := openTestPool(t)
+	workspaceID := personalWorkspaceID(t, server, pool, userToken, userID)
 
 	createdAt := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
 	firstID := uuid.MustParse("00000000-0000-0000-0000-000000000001")
 	secondID := uuid.MustParse("00000000-0000-0000-0000-000000000002")
 
 	if _, err := pool.Exec(context.Background(), `
-		insert into projects (id, name, description, owner_id, created_at)
-		values ($1, 'Stable Project A', 'same timestamp', $3, $4),
-		       ($2, 'Stable Project B', 'same timestamp', $3, $4)
-	`, firstID, secondID, userID, createdAt); err != nil {
+		insert into projects (id, name, description, owner_id, workspace_id, created_at)
+		values ($1, 'Stable Project A', 'same timestamp', $3, $5, $4),
+		       ($2, 'Stable Project B', 'same timestamp', $3, $5, $4)
+	`, firstID, secondID, userID, createdAt, workspaceID); err != nil {
 		t.Fatalf("insert stable projects: %v", err)
 	}
 
@@ -745,6 +746,23 @@ func lookupUserIDInDB(t *testing.T, email string) uuid.UUID {
 		t.Fatalf("lookup user id: %v", err)
 	}
 	return userID
+}
+
+func personalWorkspaceID(t *testing.T, server *httptest.Server, pool *pgxpool.Pool, token string, userID uuid.UUID) uuid.UUID {
+	t.Helper()
+
+	provision := doJSONRequest(t, server, http.MethodGet, "/workspaces", token, nil)
+	if provision.Code != http.StatusOK {
+		t.Fatalf("provision personal workspace: %d %s", provision.Code, provision.Body.String())
+	}
+
+	var workspaceID uuid.UUID
+	if err := pool.QueryRow(context.Background(), `
+		select id from workspaces where owner_id = $1 and is_personal limit 1
+	`, userID).Scan(&workspaceID); err != nil {
+		t.Fatalf("lookup personal workspace: %v", err)
+	}
+	return workspaceID
 }
 
 func loginSeedUser(t *testing.T, server *httptest.Server) string {

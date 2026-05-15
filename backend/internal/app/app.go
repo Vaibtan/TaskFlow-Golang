@@ -20,6 +20,7 @@ import (
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/projects"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/tasks"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/users"
+	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/workspaces"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -58,6 +59,7 @@ func New(cfg config.Config, log *slog.Logger) (*App, error) {
 	projectService := projects.NewService(dbPool, metricsService)
 	taskService := tasks.NewService(dbPool, metricsService)
 	userService := users.NewService(dbPool)
+	workspaceService := workspaces.NewService(dbPool)
 
 	router := chi.NewRouter()
 	router.Use(chiMiddleware.RequestID)
@@ -84,6 +86,7 @@ func New(cfg config.Config, log *slog.Logger) (*App, error) {
 		})
 		private.Route("/tasks", taskService.MountTaskRoutes)
 		private.Route("/users", userService.MountRoutes)
+		private.Route("/workspaces", workspaceService.MountRoutes)
 	})
 
 	return &App{router: router, db: dbPool}, nil

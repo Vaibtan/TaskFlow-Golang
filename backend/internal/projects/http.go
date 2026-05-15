@@ -20,6 +20,37 @@ func (s *Service) MountRoutes(router chi.Router) {
 	router.Delete("/{projectID}", s.handleDelete)
 	router.Get("/{projectID}/stats", s.handleStats)
 	router.Get("/{projectID}/insights", s.handleInsights)
+	router.Get("/{projectID}/events", s.handleEvents)
+}
+
+func (s *Service) handleEvents(w http.ResponseWriter, r *http.Request) {
+	identity, _ := auth.IdentityFromContext(r.Context())
+	projectID, err := uuid.Parse(chi.URLParam(r, "projectID"))
+	if err != nil {
+		httpx.WriteError(w, r, httpx.NotFoundError())
+		return
+	}
+
+	after := int64(0)
+	if raw := r.URL.Query().Get("after"); raw != "" {
+		if parsed, parseErr := strconv.ParseInt(raw, 10, 64); parseErr == nil && parsed >= 0 {
+			after = parsed
+		}
+	}
+	limit := 100
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if parsed, parseErr := strconv.Atoi(raw); parseErr == nil && parsed > 0 && parsed <= 500 {
+			limit = parsed
+		}
+	}
+
+	events, err := s.Events(r.Context(), identity, projectID, after, limit)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+
+	httpx.WriteJSON(w, http.StatusOK, events)
 }
 
 func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
