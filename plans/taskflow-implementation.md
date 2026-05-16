@@ -295,13 +295,13 @@ Wire committed project events into the frontend board. Connected clients apply t
 
 ### Acceptance criteria
 
-- [ ] Task create events appear on other connected clients without refresh
-- [ ] Task update/status move events appear on other connected clients without refresh
-- [ ] Task delete events remove cards on other connected clients
-- [ ] Client tracks last-seen project sequence
-- [ ] Reconnect replays missed project events when available
-- [ ] Snapshot fallback refreshes the board when replay is unavailable
-- [ ] Duplicate events are ignored by event ID or sequence
+- [x] Task create events appear on other connected clients without refresh
+- [x] Task update/status move events appear on other connected clients without refresh
+- [x] Task delete events remove cards on other connected clients
+- [x] Client tracks last-seen project sequence
+- [x] Reconnect replays missed project events when available
+- [x] Snapshot fallback refreshes the board when replay is unavailable
+- [x] Duplicate events are ignored by event ID or sequence
 
 ---
 

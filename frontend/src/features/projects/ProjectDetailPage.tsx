@@ -6,6 +6,7 @@ import { api, ApiError } from '../../lib/api'
 import type { ProjectInsights, Task } from '../../lib/types'
 import { useSession } from '../auth/session'
 import { TaskModal } from '../tasks/TaskModal'
+import { useProjectRealtime } from './useProjectRealtime'
 
 type TaskListData = {
   tasks: Task[]
@@ -39,6 +40,7 @@ export function ProjectDetailPage() {
     queryKey: ['project', projectId],
     queryFn: () => api.getProject(token!, projectId),
   })
+  const realtimeStatus = useProjectRealtime(projectQuery.data ? projectId : '', token)
 
   const tasksQuery = useQuery({
     queryKey: ['tasks', projectId, filters],
@@ -278,9 +280,13 @@ export function ProjectDetailPage() {
               <>
                 <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
                   <div>
-                    <h2 className="font-display text-2xl font-semibold text-[var(--text-strong)]">Task board</h2>
+                    <div className="flex items-center gap-3">
+                      <h2 className="font-display text-2xl font-semibold text-[var(--text-strong)]">Task board</h2>
+                      <LiveBadge status={realtimeStatus} />
+                    </div>
                     <p className="text-sm text-[var(--text-muted)]">
-                      Status changes update optimistically and roll back on failure.
+                      Status changes update optimistically and roll back on failure. Other users' committed
+                      changes appear here live.
                     </p>
                   </div>
                   <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -503,6 +509,25 @@ export function ProjectDetailPage() {
         />
       ) : null}
     </div>
+  )
+}
+
+function LiveBadge({ status }: { status: 'connecting' | 'open' | 'closed' }) {
+  const config = {
+    open: { label: 'Live', dot: 'bg-emerald-400', text: 'text-emerald-300' },
+    connecting: { label: 'Connecting', dot: 'bg-amber-400', text: 'text-amber-300' },
+    closed: { label: 'Reconnecting', dot: 'bg-rose-400', text: 'text-rose-300' },
+  }[status]
+
+  return (
+    <span
+      className={`inline-flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--panel)] px-3 py-1 text-xs font-medium ${config.text}`}
+      role="status"
+      aria-live="polite"
+    >
+      <span className={`h-2 w-2 rounded-full ${config.dot}`} aria-hidden="true" />
+      {config.label}
+    </span>
   )
 }
 
