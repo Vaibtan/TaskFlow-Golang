@@ -17,10 +17,24 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
 
+  redis:
+    image: redis:7-alpine
+    container_name: taskflow-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "no", "--save", ""]
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+
   api:
     build:
       context: ./backend
       dockerfile: Dockerfile
+    image: taskflow/backend:local
     container_name: taskflow-api
     restart: unless-stopped
     environment:
@@ -42,6 +56,54 @@ services:
     ports:
       - "8080:8080"
 
+  collab:
+    image: taskflow/backend:local
+    container_name: taskflow-collab
+    restart: unless-stopped
+    command: [ "./taskflow-collab" ]
+    environment:
+      APP_ENV: production
+      PORT: 8090
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}?sslmode=disable
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET: ${JWT_SECRET}
+    depends_on:
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -q -O - http://127.0.0.1:8090/readyz >/dev/null 2>&1 || exit 1" ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    ports:
+      - "8090:8090"
+
+  worker:
+    image: taskflow/backend:local
+    container_name: taskflow-worker
+    restart: unless-stopped
+    command: [ "./taskflow-worker" ]
+    environment:
+      APP_ENV: production
+      PORT: 8091
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}?sslmode=disable
+      REDIS_URL: redis://redis:6379/0
+      RELAY_POLL_INTERVAL: 1s
+    depends_on:
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -q -O - http://127.0.0.1:8091/readyz >/dev/null 2>&1 || exit 1" ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    ports:
+      - "8091:8091"
+
   frontend:
     build:
       context: ./frontend
@@ -60,6 +122,10 @@ services:
     restart: unless-stopped
     depends_on:
       api:
+        condition: service_healthy
+      collab:
+        condition: service_healthy
+      worker:
         condition: service_healthy
     healthcheck:
       test: [ "CMD-SHELL", "wget -q -O - http://127.0.0.1:9090/-/ready >/dev/null 2>&1 || exit 1" ]

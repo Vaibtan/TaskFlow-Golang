@@ -8,3 +8,13 @@ scrape_configs:
     static_configs:
       - targets:
           - api:8080
+  - job_name: taskflow-collab
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - collab:8090
+  - job_name: taskflow-worker
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - worker:8091

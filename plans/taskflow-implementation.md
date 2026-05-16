@@ -275,13 +275,13 @@ Add Redis to local Compose and introduce a separate Go collaboration gateway. Th
 
 ### Acceptance criteria
 
-- [ ] Docker Compose starts Redis, API, collab gateway, worker, frontend, Prometheus, and Grafana
-- [ ] Collab gateway exposes health and metrics endpoints
-- [ ] WebSocket connect requires a valid JWT
-- [ ] Client can subscribe and unsubscribe to an authorized project
-- [ ] Unauthorized subscriptions return protocol errors
-- [ ] Redis pub/sub delivers events across gateway instances locally
-- [ ] Gateway uses bounded per-connection send queues
+- [x] Docker Compose starts Redis, API, collab gateway, worker, frontend, Prometheus, and Grafana
+- [x] Collab gateway exposes health and metrics endpoints
+- [x] WebSocket connect requires a valid JWT
+- [x] Client can subscribe and unsubscribe to an authorized project
+- [x] Unauthorized subscriptions return protocol errors
+- [x] Redis pub/sub delivers events across gateway instances locally
+- [x] Gateway uses bounded per-connection send queues
 
 ---
 

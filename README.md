@@ -8,7 +8,8 @@ TaskFlow is a full-stack task management system built for the take-home assignme
 - **Frontend**: React + TypeScript, React Router, TanStack Query, Zod, and a custom component system built with Tailwind-based UI primitives
 - **Database**: PostgreSQL, run through Docker only
 - **Monitoring**: Prometheus + Grafana for operational telemetry, plus an in-app project insights dashboard
-- **Runtime**: Docker Compose brings up PostgreSQL, API, frontend, Prometheus, and Grafana
+- **Realtime**: Redis pub/sub, a separate Go collaboration WebSocket gateway, and a Go outbox-relay worker around the transactional write core
+- **Runtime**: Docker Compose brings up PostgreSQL, Redis, API, collaboration gateway, worker, frontend, Prometheus, and Grafana
 
 ## Implemented Components
 
@@ -18,7 +19,10 @@ TaskFlow is a full-stack task management system built for the take-home assignme
 - **Projects module**: create, list, detail, update, delete, stats, and insights APIs
 - **Tasks module**: create, update, delete, filters, assignee validation, authorization, task event recording
 - **Users module**: authenticated assignee search by name or email
-- **Platform module**: config loading, DB connection, migrations, seed flow, structured logging, graceful shutdown, health and readiness checks, Prometheus metrics
+- **Events module**: durable per-project event stream and transactional outbox written in the same transaction as domain changes
+- **Collaboration gateway** (`cmd/collab`): JWT-authenticated WebSocket service with a versioned envelope protocol, per-project subscription authorization, Redis-driven fanout, and bounded per-connection send queues
+- **Outbox relay worker** (`cmd/worker`): single publisher that drains the outbox and republishes committed events onto Redis pub/sub so every gateway instance can fan them out
+- **Platform module**: config loading, DB connection, migrations, seed flow, structured logging, graceful shutdown, health and readiness checks, Prometheus metrics, Redis bus abstraction
 
 ### Frontend
 
@@ -38,7 +42,8 @@ TaskFlow is a full-stack task management system built for the take-home assignme
 
 - **Prometheus metrics**: HTTP traffic, latency, in-flight requests, auth/project/task counters, DB pool metrics, Go runtime metrics
 - **Grafana dashboard**: preprovisioned operational dashboard for local review and debugging
-- **Docker stack**: PostgreSQL, API, frontend, Prometheus, and Grafana
+- **Realtime metrics**: collaboration gateway and worker each expose `/healthz`, `/readyz`, and a Prometheus `/metrics` endpoint (relay publish/drain counters, Go runtime metrics)
+- **Docker stack**: PostgreSQL, Redis, API, collaboration gateway, worker, frontend, Prometheus, and Grafana
 
 ## Current System Design Diagram
 
@@ -196,6 +201,7 @@ The `.env.example` file is the source of truth. The important variables are:
 | `POSTGRES_USER` | PostgreSQL user |
 | `POSTGRES_PASSWORD` | PostgreSQL password |
 | `POSTGRES_PORT` | Host port mapped to PostgreSQL |
+| `REDIS_PORT` | Host port mapped to Redis |
 | `JWT_SECRET` | Required secret for signing JWT tokens |
 | `SEED_USER_NAME` | Demo user display name |
 | `SEED_USER_EMAIL` | Demo user login email |
@@ -213,11 +219,12 @@ docker compose up --build -d
 
 Startup sequence:
 
-1. PostgreSQL starts and exposes a health check.
+1. PostgreSQL and Redis start and expose health checks.
 2. The Go API waits for PostgreSQL, runs migrations, restores seed data, and exposes health and metrics endpoints.
-3. The frontend starts behind Nginx and proxies `/api` requests to the API.
-4. Prometheus scrapes `/metrics`.
-5. Grafana provisions its Prometheus datasource and dashboard.
+3. The collaboration gateway and outbox-relay worker wait for the API (schema ready) and Redis, then start.
+4. The frontend starts behind Nginx and proxies `/api` requests to the API.
+5. Prometheus scrapes API, collaboration gateway, and worker `/metrics` endpoints.
+6. Grafana provisions its Prometheus datasource and dashboard.
 
 Applications and dashboards:
 
@@ -226,6 +233,8 @@ Applications and dashboards:
 - Health check: `http://localhost:8080/healthz`
 - Readiness check: `http://localhost:8080/readyz`
 - Metrics endpoint: `http://localhost:8080/metrics`
+- Collaboration gateway: `ws://localhost:8090/ws` (auth via `Authorization: Bearer <jwt>` header or `?token=<jwt>`); health/metrics on `http://localhost:8090/healthz` and `/metrics`
+- Worker (outbox relay): health/metrics on `http://localhost:8091/healthz` and `/metrics`
 - Prometheus: `http://localhost:9090`
 - Grafana: `http://localhost:3001` (`admin` / `admin`)
 
@@ -303,7 +312,7 @@ curl http://localhost:8080/metrics
 
 Check the operational stack:
 
-- Open `http://localhost:9090` and confirm the `up` target for `taskflow-api`
+- Open `http://localhost:9090` and confirm the `up` targets for `taskflow-api`, `taskflow-collab`, and `taskflow-worker`
 - Open `http://localhost:3001` and confirm the TaskFlow dashboard loads
 
 Check the product:

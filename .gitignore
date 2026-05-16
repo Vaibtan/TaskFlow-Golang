@@ -1,5 +1,5 @@
 .env
-backend/taskflow-api.exe
+backend/*.exe
 frontend/dist
 frontend/node_modules
 *.log
