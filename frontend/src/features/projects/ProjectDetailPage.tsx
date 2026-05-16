@@ -153,6 +153,19 @@ export function ProjectDetailPage() {
     },
   })
 
+  // Description is owned by the collaborative document path (decision
+  // #57); edits go through PUT /tasks/{id}/description, not PATCH.
+  const descriptionMutation = useMutation({
+    mutationFn: ({ taskId, text }: { taskId: string; text: string }) =>
+      api.saveDescription(token!, taskId, text),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['tasks', projectId] }),
+        queryClient.invalidateQueries({ queryKey: ['project', projectId] }),
+      ])
+    },
+  })
+
   const deleteProject = useMutation({
     mutationFn: () => api.deleteProject(token!, projectId),
     onSuccess: () => navigate('/projects'),
@@ -579,13 +592,19 @@ export function ProjectDetailPage() {
           task={modalState.task}
           onClose={() => setModalState(null)}
           onSubmit={async (payload) => {
+            const { descriptionChanged, ...taskPayload } = payload
             if (modalState.mode === 'create') {
-              await createTask.mutateAsync(payload)
+              await createTask.mutateAsync(taskPayload)
               return
             }
 
-            if (!modalState.task) return
-            await taskMutation.mutateAsync({ taskId: modalState.task.id, payload })
+            const editTask = modalState.task
+            if (!editTask) return
+            const { description, ...rest } = taskPayload
+            await taskMutation.mutateAsync({ taskId: editTask.id, payload: rest })
+            if (descriptionChanged) {
+              await descriptionMutation.mutateAsync({ taskId: editTask.id, text: description })
+            }
           }}
         />
       ) : null}

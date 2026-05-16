@@ -9,7 +9,7 @@
 - **Frontend posture**: React + TypeScript with React Router, cached server state, optimistic task updates, and responsive board-first UX
 - **Persistence**: PostgreSQL via Docker only, explicit up/down migrations, automatic migration on startup
 - **Auth**: JWT bearer auth with bcrypt password hashing and route protection on both API and UI
-- **Policy**: owner controls project metadata and all task fields, visible collaborators can create tasks, assignees can change only their assigned task status, owner or creator can delete tasks
+- **Policy**: owner controls project metadata and task metadata, writable workspace members can create tasks, workspace viewers are read-only, assignees can change assigned task status and write assigned task descriptions through the document path, owner or creator can delete tasks
 - **Testing**: vertical TDD slices with behavior-focused integration tests on backend and user-visible behavior tests on frontend
 - **Observability split**: operational telemetry lives outside the product UI via Prometheus and Grafana; product-facing insights live inside the app
 - **Metrics discipline**: Prometheus metrics use only low-cardinality labels such as route templates, status classes, actions, and bounded enums
@@ -116,7 +116,7 @@ Deliver the operational and reviewer-facing polish: project stats endpoint, pagi
 
 ### What to build
 
-Add low-risk polish after all required and hardening phases are stable: persisted dark mode and drag-and-drop status changes built on the existing task status mutation contract.
+Add low-risk polish after all required and hardening phases are stable: persisted dark mode and the first drag-and-drop status-changing interaction. Phase 16 later replaces the old patch-based drag path with server-owned ranked movement via `POST /tasks/:id/move`.
 
 ### Acceptance criteria
 
@@ -327,21 +327,21 @@ Add server-owned LexoRank-style task ordering inside each project/status column.
 
 ## Phase 17: Collaborative Task Description Documents
 
-**User stories**: simultaneous Markdown editing, durable document recovery, description projection
+**User stories**: durable Markdown document foundation, document recovery, description projection
 
 ### What to build
 
-Introduce the collaborative document model for task descriptions. Documents are lazily created from existing task descriptions, CRDT updates are persisted before broadcast, snapshots compact replay cost, and `tasks.description` becomes a projection.
+Introduce the collaborative document model for task descriptions. Documents are lazily created from existing task descriptions, REST text updates are appended to a durable log, count-based snapshots compact replay cost, and `tasks.description` becomes a projection. Phase 18 adds the multi-client editor, Yjs-style WebSocket updates, presence, and durable ACK flow.
 
 ### Acceptance criteria
 
-- [ ] Opening a collaborative editor creates or loads the task description document
-- [ ] Existing scalar descriptions initialize the first document snapshot
-- [ ] Every content update is appended to `collab_document_updates`
-- [ ] `collab_documents` stores latest snapshot metadata and text projection
-- [ ] `tasks.description` is updated from the document projection
-- [ ] REST description writes go through the collaborative document path
-- [ ] Snapshot and compaction policy retains a safe update tail
+- [x] Opening the task description surface creates or loads the task description document
+- [x] Existing scalar descriptions initialize the first document snapshot
+- [x] Every content update is appended to `collab_document_updates`
+- [x] `collab_documents` stores latest snapshot metadata and text projection
+- [x] `tasks.description` is updated from the document projection
+- [x] REST description writes go through the collaborative document path
+- [x] Snapshot and compaction policy retains a safe update tail
 
 ---
 

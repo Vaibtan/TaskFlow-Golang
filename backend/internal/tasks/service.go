@@ -244,6 +244,14 @@ func (s *Service) Update(ctx context.Context, identity auth.Identity, taskID uui
 		s.telemetry.ObserveTaskMutation("update", platformmetrics.ResultLabel(err))
 	}()
 
+	// Description is owned by the collaborative document path (decision
+	// #57); it must never be written through PATCH.
+	if req.Description != nil {
+		return Task{}, httpx.ValidationError(map[string]string{
+			"description": "must be updated via PUT /tasks/{id}/description",
+		})
+	}
+
 	task, err = dbtx.InTx(ctx, s.db, func(tx pgx.Tx) (Task, error) {
 		if _, e := lockTaskProjectForUpdate(ctx, tx, taskID); e != nil {
 			return Task{}, e
@@ -270,7 +278,6 @@ func (s *Service) Update(ctx context.Context, identity auth.Identity, taskID uui
 		}
 
 		title := current.Title
-		description := current.Description
 		status := current.Status
 		priority := current.Priority
 		assigneeID := current.AssigneeID
@@ -278,9 +285,6 @@ func (s *Service) Update(ctx context.Context, identity auth.Identity, taskID uui
 
 		if req.Title != nil {
 			title = strings.TrimSpace(*req.Title)
-		}
-		if req.Description != nil {
-			description = strings.TrimSpace(*req.Description)
 		}
 		if req.Status != nil {
 			status = *req.Status
@@ -306,7 +310,6 @@ func (s *Service) Update(ctx context.Context, identity auth.Identity, taskID uui
 		}
 		assigneeChanged := !sameOptionalUUID(current.AssigneeID, assigneeID)
 		detailsChanged := title != current.Title ||
-			description != current.Description ||
 			priority != current.Priority ||
 			!sameOptionalString(current.DueDate, normalizedDueDate)
 		completedAt := completedAtForStatusChange(current.CompletedAt, previousStatus, status)
@@ -315,18 +318,17 @@ func (s *Service) Update(ctx context.Context, identity auth.Identity, taskID uui
 		if e := tx.QueryRow(ctx, `
 			update tasks
 			set title = $2,
-			    description = nullif($3, ''),
-			    status = $4,
-			    priority = $5,
-			    assignee_id = $6,
-			    due_date = $7,
-			    completed_at = $8,
-			    rank = $9,
+			    status = $3,
+			    priority = $4,
+			    assignee_id = $5,
+			    due_date = $6,
+			    completed_at = $7,
+			    rank = $8,
 			    updated_at = now()
 			where id = $1
 			returning id, title, coalesce(description, ''), status, priority, project_id, assignee_id, created_by,
 			          coalesce(to_char(due_date, 'YYYY-MM-DD'), ''), created_at, updated_at, rank
-		`, taskID, title, description, status, priority, assigneeID, parseNullableDate(normalizedDueDate), completedAt, rankValue).
+		`, taskID, title, status, priority, assigneeID, parseNullableDate(normalizedDueDate), completedAt, rankValue).
 			Scan(
 				&updated.ID,
 				&updated.Title,

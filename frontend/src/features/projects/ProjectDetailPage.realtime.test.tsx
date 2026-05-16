@@ -49,6 +49,7 @@ function makeTask(id: string, title: string, status: Task['status'] = 'todo'): T
 }
 
 let tasks: Task[] = []
+let descriptionText = 'Fresh document body'
 
 function jsonResponse(body: unknown) {
   return new Response(JSON.stringify(body), {
@@ -64,6 +65,9 @@ function installFetch() {
       const url = String(input)
       if (url.includes('/projects/proj-1/events')) {
         return jsonResponse({ events: [], meta: { after: 0, limit: 100, count: 0, latest_sequence: 0 } })
+      }
+      if (url.includes('/tasks/t-1/description')) {
+        return jsonResponse({ text: descriptionText, version: 1, updated_at: '2026-05-16T00:00:00Z' })
       }
       if (url.includes('/projects/proj-1/tasks')) {
         return jsonResponse({ tasks, meta: { page: 1, limit: 30, total: tasks.length } })
@@ -123,6 +127,7 @@ describe('ProjectDetailPage realtime board', () => {
   beforeEach(() => {
     sockets = []
     tasks = [makeTask('t-1', 'Original task')]
+    descriptionText = 'Fresh document body'
     localStorage.clear()
     installFetch()
     vi.stubGlobal('WebSocket', FakeWS as unknown as typeof WebSocket)
@@ -187,5 +192,14 @@ describe('ProjectDetailPage realtime board', () => {
     expect(
       await screen.findByText('Drag ordering is available only on the unfiltered board.'),
     ).toBeInTheDocument()
+  })
+
+  it('loads the latest description document when opening edit', async () => {
+    renderBoard()
+    expect(await screen.findByText('Original task')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+
+    expect(await screen.findByDisplayValue('Fresh document body')).toBeInTheDocument()
   })
 })

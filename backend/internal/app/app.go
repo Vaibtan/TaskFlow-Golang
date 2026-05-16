@@ -12,6 +12,7 @@ import (
 	chiMiddleware "github.com/go-chi/chi/v5/middleware"
 
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/auth"
+	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/collabdoc"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/config"
 	platformdb "github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/db"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/httpx"
@@ -58,6 +59,7 @@ func New(cfg config.Config, log *slog.Logger) (*App, error) {
 	authService := auth.NewService(dbPool, cfg.JWTSecret, time.Duration(cfg.JWTTTLHours)*time.Hour, metricsService)
 	projectService := projects.NewService(dbPool, metricsService)
 	taskService := tasks.NewService(dbPool, metricsService)
+	collabDocService := collabdoc.NewService(dbPool)
 	userService := users.NewService(dbPool)
 	workspaceService := workspaces.NewService(dbPool)
 
@@ -84,7 +86,10 @@ func New(cfg config.Config, log *slog.Logger) (*App, error) {
 			projectService.MountRoutes(projectRouter)
 			taskService.MountProjectRoutes(projectRouter)
 		})
-		private.Route("/tasks", taskService.MountTaskRoutes)
+		private.Route("/tasks", func(taskRouter chi.Router) {
+			taskService.MountTaskRoutes(taskRouter)
+			collabDocService.MountTaskRoutes(taskRouter)
+		})
 		private.Route("/users", userService.MountRoutes)
 		private.Route("/workspaces", workspaceService.MountRoutes)
 	})

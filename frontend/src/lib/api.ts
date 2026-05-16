@@ -114,6 +114,18 @@ export const api = {
   deleteTask(token: string, taskId: string) {
     return request<void>(`/tasks/${taskId}`, { method: 'DELETE', token })
   },
+  getDescription(token: string, taskId: string) {
+    return request<{ text: string; version: number; updated_at: string }>(
+      `/tasks/${taskId}/description`,
+      { token },
+    )
+  },
+  saveDescription(token: string, taskId: string, text: string) {
+    return request<{ text: string; version: number; updated_at: string }>(
+      `/tasks/${taskId}/description`,
+      { method: 'PUT', token, body: { text } },
+    )
+  },
   getProjectStats(token: string, projectId: string) {
     return request<ProjectStats>(`/projects/${projectId}/stats`, { token })
   },

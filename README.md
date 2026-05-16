@@ -1,6 +1,6 @@
 # TaskFlow
 
-TaskFlow is a full-stack task management system built for the take-home assignment in [TASK.md](TASK.md). It includes JWT authentication, project and task management, relational authorization rules, PostgreSQL migrations, Docker-first local setup, Prometheus and Grafana telemetry, and a responsive React workspace with in-app project insights.
+TaskFlow is a full-stack task management system built for the take-home assignment in [TASK.md](TASK.md). It includes JWT authentication, workspace/project/task management, relational authorization rules, PostgreSQL migrations, Docker-first local setup, Prometheus and Grafana telemetry, realtime board updates, document-backed task descriptions, and a responsive React workspace with in-app project insights.
 
 ## 1. Overview
 
@@ -17,8 +17,10 @@ TaskFlow is a full-stack task management system built for the take-home assignme
 
 - **Auth module**: registration, login, bcrypt hashing, JWT issuance, bearer auth middleware
 - **Projects module**: create, list, detail, update, delete, stats, and insights APIs
-- **Tasks module**: create, update, delete, filters, assignee validation, authorization, task event recording
+- **Tasks module**: create, update, delete, filters, assignee validation, authorization, task event recording, and server-owned ranked board movement
+- **Collab documents module**: lazy task-description document creation, append-only document update log, snapshot/projection storage, and `tasks.description` projection updates
 - **Users module**: authenticated assignee search by name or email
+- **Workspaces module**: personal workspaces, workspace membership, role-gated member management, and pending invites
 - **Events module**: durable per-project event stream and transactional outbox written in the same transaction as domain changes
 - **Collaboration gateway** (`cmd/collab`): JWT-authenticated WebSocket service with a versioned envelope protocol, per-project subscription authorization, Redis-driven fanout, and bounded per-connection send queues
 - **Outbox relay worker** (`cmd/worker`): single publisher that drains the outbox and republishes committed events onto Redis pub/sub so every gateway instance can fan them out
@@ -28,7 +30,7 @@ TaskFlow is a full-stack task management system built for the take-home assignme
 
 - **Session flow**: register, login, persisted auth, protected routes
 - **Projects workspace**: projects list, project detail shell, board-first task view
-- **Task interactions**: create/edit modal, assignee search, optimistic status updates, drag-and-drop status movement
+- **Task interactions**: create/edit modal, document-backed description load/save, assignee search, optimistic status updates, and ranked drag-and-drop status/reorder movement
 - **Insights view**: project summary cards, status and priority distributions, throughput trend, assignee workload, recent activity
 - **UI foundation**: responsive layout, explicit loading/error/empty states, dark mode persistence
 
@@ -37,6 +39,7 @@ TaskFlow is a full-stack task management system built for the take-home assignme
 - **Schema migrations**: versioned up/down SQL migrations managed at API startup
 - **Seed data**: idempotent demo user, demo project, demo tasks, and seed task events
 - **Lifecycle analytics**: `completed_at` tracking plus `task_events` for create, update, status change, assignee change, and delete
+- **Collaboration document storage**: `collab_documents` plus append-only `collab_document_updates`; `tasks.description` is the latest Markdown projection for list/detail reads
 
 ### Operations
 
@@ -55,6 +58,9 @@ flowchart LR
     FE[React Frontend<br/>Nginx-served SPA]
     API[Go API<br/>chi modular monolith]
     DB[(PostgreSQL)]
+    REDIS[(Redis)]
+    COLLAB[Go Collab Gateway<br/>WebSocket]
+    WORKER[Go Worker<br/>Outbox Relay]
     PROM[Prometheus]
     GRAF[Grafana]
 
@@ -62,13 +68,20 @@ flowchart LR
         AUTH[Auth]
         PROJ[Projects]
         TASK[Tasks]
+        COLLABDOC[Collab Documents]
         USERS[Users]
+        EVENTS[Events<br/>project_events, outbox]
+        WORKSPACES[Workspaces]
         PLATFORM[Platform<br/>config, migrations, logging, metrics]
     end
 
     subgraph Product Analytics
         TASKS_TABLE[(tasks)]
         EVENTS_TABLE[(task_events)]
+        PROJECT_EVENTS[(project_events)]
+        OUTBOX[(outbox_events)]
+        COLLAB_DOCS[(collab_documents)]
+        COLLAB_UPDATES[(collab_document_updates)]
     end
 
     U -->|HTTP| FE
@@ -76,15 +89,31 @@ flowchart LR
     API --> AUTH
     API --> PROJ
     API --> TASK
+    API --> COLLABDOC
     API --> USERS
+    API --> WORKSPACES
+    API --> EVENTS
     API --> PLATFORM
     AUTH --> DB
     PROJ --> DB
     TASK --> DB
+    COLLABDOC --> DB
     USERS --> DB
+    WORKSPACES --> DB
+    EVENTS --> DB
     DB --> TASKS_TABLE
     DB --> EVENTS_TABLE
+    DB --> PROJECT_EVENTS
+    DB --> OUTBOX
+    DB --> COLLAB_DOCS
+    DB --> COLLAB_UPDATES
+    WORKER -->|poll outbox| DB
+    WORKER -->|publish committed events| REDIS
+    FE -->|/ws| COLLAB
+    COLLAB -->|subscribe fanout| REDIS
     API -->|/metrics| PROM
+    COLLAB -->|/metrics| PROM
+    WORKER -->|/metrics| PROM
     PROM --> GRAF
     FE -->|Insights API| API
 ```
@@ -96,26 +125,23 @@ flowchart LR
 - Migrations run automatically on API startup, and seeding is idempotent. That keeps `docker compose up` as the primary happy path.
 - Operational telemetry is intentionally separate from product analytics. Prometheus and Grafana track service health and API behavior, while the app's project insights tab is backed by explicit task lifecycle data in PostgreSQL.
 - Authorization is explicit and deliberate.
-- Project owner controls project metadata and all task fields.
-- Visible collaborators can create tasks in accessible projects.
-- Assignees can update only the status of tasks assigned to them.
+- Project owner controls project metadata and task metadata.
+- Writable workspace members can create tasks in accessible projects; workspace viewers are read-only; legacy assignee visibility is preserved for non-members.
+- Assignees can update assigned task status and write assigned task descriptions through the document endpoint.
 - Owner or task creator can delete tasks.
 - The frontend is board-first because task status is the most important state transition in this product. Filters, optimistic status updates, and visible loading/error/empty states are treated as core UX, not polish.
 - The backend records task lifecycle events and completion timestamps so throughput, recent activity, workload, and cycle-time reporting are based on durable domain data rather than guessed from `updated_at`.
-- Realtime and collaborative editing are not implemented in the current app. The next architecture phase adds them around the existing write core instead of replacing the working modular monolith.
+- Realtime board updates are implemented through a separate WebSocket collaboration gateway, Redis pub/sub, and an outbox relay worker. The durable task-description document model is implemented; the live collaborative Markdown editor, presence, cursors, and document WebSocket sync are the next major feature.
 
 ## 3. Planned Distributed Direction
 
-TaskFlow is now moving beyond the assignment baseline toward a scalable collaborative task platform. These items are planned architecture, not current runtime services, and should be implemented Docker-first before any production deployment.
+TaskFlow is now moving beyond the assignment baseline toward a scalable collaborative task platform. Workspaces, durable project events, transactional outbox, Redis fanout, the collaboration gateway, the worker relay, live board updates, and server-owned board ranking are implemented locally. The remaining distributed items should continue to be implemented Docker-first before any production deployment.
 
-- Add a workspace, membership, invite, and role model before true collaboration so project access is explicit instead of inferred only from task assignment.
-- Add `project_events` and a transactional outbox so domain writes, realtime replay, notification generation, search indexing, and analytics projections are driven from committed events.
-- Add Redis, a Go worker service, and a separate Go collaboration gateway to the local Docker stack. PostgreSQL remains the source of truth for domain data and durable collaboration state.
-- Use WebSocket-only realtime for v1 collaboration. WebSocket handles subscriptions, presence, cursor state, typing state, collaborative document updates, acknowledgements, reconnect/catch-up, backpressure, and protocol errors.
-- Keep task metadata writes REST-only in v1. The API commits task changes transactionally, and the realtime gateway broadcasts the committed results.
-- Support live board updates and drag/status sync through REST commits plus WebSocket broadcasts. Board ordering should use server-owned rank values, not CRDT ordering.
-- Support collaborative Markdown task descriptions with CRDT documents stored as PostgreSQL snapshots plus append-only update logs. `tasks.description` remains a denormalized latest-text projection.
-- Route all task description writes through the collaborative document path once collaboration is enabled. REST `PATCH /tasks/:id` should not directly overwrite `tasks.description`.
+- Use WebSocket-only realtime for v1 collaboration. WebSocket already handles project subscriptions and live board event fanout; Phase 18 extends it to presence, cursor state, typing state, collaborative document updates, acknowledgements, reconnect/catch-up, backpressure, and protocol errors for document editing.
+- Keep task metadata writes REST-only in v1. The API commits task changes transactionally, and the realtime gateway broadcasts the committed results through the outbox/Redis path.
+- Continue using server-owned rank values for board ordering; board ordering is not CRDT state.
+- The durable task-description document model is in place: PostgreSQL stores document snapshots plus append-only update logs, and `tasks.description` remains a denormalized latest-text projection.
+- Route all task description writes through the document path. REST `PATCH /tasks/:id` rejects `description` and does not rewrite the description projection during unrelated metadata/status edits.
 - Add flat task comments with realtime broadcasts, an async notification worker, search/indexing pipeline, attachment service, workspace analytics rollups, and shard-ready tenancy boundaries.
 - Add Redis-backed rate limiting: token bucket for general authenticated API traffic, GCRA for auth and expensive endpoints, and separate policies for WebSocket connections, subscriptions, durable document updates, and ephemeral messages.
 - Use GCP as the production origin platform after the local distributed stack is stable: Cloud Run for API/collab/worker, Cloud SQL for PostgreSQL, Memorystore for Redis, and Cloudflare for DNS, TLS, CDN, WAF, bot protection, and edge-level rate limiting.
@@ -551,6 +577,9 @@ GET /projects/uuid/tasks?status=in_progress&assignee=uuid&page=1&limit=12
 - `GET /projects/:id/tasks?status=&assignee=&page=&limit=`
 - `POST /projects/:id/tasks`
 - `PATCH /tasks/:id`
+- `POST /tasks/:id/move`
+- `GET /tasks/:id/description`
+- `PUT /tasks/:id/description`
 - `DELETE /tasks/:id`
 
 Example create task request:
@@ -578,6 +607,7 @@ Example task response:
   "project_id": "uuid",
   "assignee_id": "uuid",
   "created_by": "uuid",
+  "rank": "000001",
   "due_date": "2026-04-22",
   "created_at": "2026-04-11T00:00:00Z",
   "updated_at": "2026-04-11T00:00:00Z"
@@ -598,6 +628,7 @@ Example filtered task list response:
       "project_id": "uuid",
       "assignee_id": "uuid",
       "created_by": "uuid",
+      "rank": "000001",
       "due_date": "2026-04-22",
       "created_at": "2026-04-11T00:00:00Z",
       "updated_at": "2026-04-11T00:00:00Z"
@@ -610,6 +641,38 @@ Example filtered task list response:
   }
 }
 ```
+
+Example move task request:
+
+```json
+{
+  "status": "done",
+  "previous_task_id": "uuid-or-null",
+  "next_task_id": null
+}
+```
+
+`POST /tasks/:id/move` is the ranked board movement endpoint. The server computes `rank`; clients never send one. `PATCH /tasks/:id` still supports metadata edits and status-dropdown updates; status-changing PATCHes append the task to the target column with a server-computed rank. `PATCH /tasks/:id` rejects `description`; description writes use the document endpoint below.
+
+Example description document response:
+
+```json
+{
+  "text": "Review all task endpoints from the UI",
+  "version": 1,
+  "updated_at": "2026-04-12T00:00:00Z"
+}
+```
+
+Example description document update:
+
+```json
+{
+  "text": "Review all task endpoints from the UI and update checklist notes"
+}
+```
+
+`GET /tasks/:id/description` lazily creates the document from the scalar task description if needed. `PUT /tasks/:id/description` appends a document update, advances the document version, updates the text projection, and bumps the task's `updated_at`.
 
 Example update task request:
 
@@ -635,6 +698,7 @@ Example update task response:
   "project_id": "uuid",
   "assignee_id": "uuid",
   "created_by": "uuid",
+  "rank": "000123",
   "due_date": "2026-04-24",
   "created_at": "2026-04-11T00:00:00Z",
   "updated_at": "2026-04-12T00:00:00Z"
@@ -716,13 +780,10 @@ The assignment baseline is implemented. The next work is tracked as checklist ph
 
 Near-term roadmap:
 
-- Workspace, membership, invite, and role model
-- Durable project event stream plus transactional outbox
-- Redis and separate WebSocket collaboration gateway
-- Realtime board subscriptions, replay, reconnect, and cross-gateway fanout
-- Server-owned board ranking for drag/status sync
-- Collaborative Markdown task descriptions backed by CRDT snapshots and update logs
-- Realtime comments, notifications, search/indexing, attachments, and workspace analytics rollups
+- Collaborative Markdown editor UI over the existing description document model, including Yjs-style updates, ACKs, presence, cursors, typing state, reconnect, and snapshot fallback
+- Realtime comments and project activity feed from durable project events
+- Notifications generated asynchronously from committed outbox events
+- Search/indexing, attachments, and workspace analytics rollups
 - Redis-backed rate limiting for REST and collaboration traffic
 - Expanded observability for API, worker, Redis, collab gateway, outbox lag, replay behavior, and WebSocket health
 

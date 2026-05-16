@@ -364,9 +364,9 @@ The guiding principle is to keep transactional project/task/workspace writes sim
 
 **Reasoning**: Subscription authorization and collaboration depend on correct tenant and permission boundaries. Durable event shape should exist before realtime delivery. Realtime UI should be added after replay and catch-up semantics are in place.
 
-## Implementation Interview Decisions (Phases 12–16)
+## Implementation Interview Decisions (Phases 12–17)
 
-These decisions were settled while building the phased roadmap: some confirmed through implementation-time interviews with the maintainer (43–49, 52–53), others made by the implementer during a phase or hardened during post-implementation review (50–51, 54–55). They refine the higher-level decisions above with concrete, hard-to-reverse choices and are equally binding for future sessions.
+These decisions were settled while building the phased roadmap: some confirmed through implementation-time interviews with the maintainer (43–49, 52–53, 56–57), others made by the implementer during a phase or hardened during post-implementation review (50–51, 54–55, 58). They refine the higher-level decisions above with concrete, hard-to-reverse choices and are equally binding for future sessions.
 
 ### 43. Default workspace for new projects
 
@@ -444,7 +444,7 @@ These decisions were settled while building the phased roadmap: some confirmed t
 
 **Question**: How is a board move/reorder (status change + position within a column) written?
 
-**Decision**: A dedicated `POST /tasks/{id}/move` endpoint with body `{ status, previous_task_id, next_task_id }`. `previous_task_id`/`next_task_id` are the neighbor tasks the moved task should land between in the target status column; either may be null to mean the top or bottom edge. The server computes the canonical LexoRank-style rank transactionally — clients never send a rank. The response is the updated task (including its `rank`); the move emits a `task.moved` project event plus outbox entry through the existing events/relay/collab pipeline. `PATCH /tasks/{id}` is unchanged and never writes `rank`.
+**Decision**: A dedicated `POST /tasks/{id}/move` endpoint with body `{ status, previous_task_id, next_task_id }`. `previous_task_id`/`next_task_id` are the neighbor tasks the moved task should land between in the target status column; either may be null to mean the top or bottom edge. The server computes the canonical LexoRank-style rank transactionally — clients never send a rank. The response is the updated task (including its `rank`); the move emits a `task.moved` project event plus outbox entry through the existing events/relay/collab pipeline. `PATCH /tasks/{id}` remains the field-edit/status-dropdown endpoint; if it changes status it appends the task to the target column with a server-computed rank, and if it does not change status it leaves rank unchanged.
 
 **Reasoning**: Keeps reorder intent separate from field edits, preserves the single REST write path (#12), and gives an explicit, hard-to-misuse contract for the server-owned rank (#26/#27). Neighbor context (rather than an absolute index or client rank) is what survives concurrent boards. (Phase 16.)
 
@@ -472,9 +472,33 @@ These decisions were settled while building the phased roadmap: some confirmed t
 
 **Reasoning**: The unique index makes any duplicate-rank regression a hard failure instead of silent disorder; per-project serialization closes the concurrent-create race; status-change re-ranking prevents a PATCHed task from carrying a foreign column's rank; two-phase rebalance keeps the new constraint satisfiable; disabling partial-board DnD prevents wrong neighbour computation. (Phase 16, post-implementation review.)
 
+### 56. Collaborative description document API and storage model
+
+**Question**: How are task description documents exposed over REST and stored, given the server is not the CRDT merge authority (#4/#5)?
+
+**Decision**: Dedicated endpoints `GET /tasks/{id}/description` (lazily creates or loads the document, returns `{ text, version, updated_at }`) and `PUT /tasks/{id}/description { text }` (appends an update, reprojects, returns the new state). Storage (migration `000007`): `collab_documents` (one row per `task_id`, holding the latest `text_projection`, a `snapshot` blob, `snapshot_version`, and the monotonic `update_seq`) and append-only `collab_document_updates` (`document_id`, `seq`, `kind`, `payload bytea`, `actor_id`, unique `(document_id, seq)`). The document is created lazily on first access, seeding `text_projection`/`snapshot` from the existing scalar `tasks.description` (#28). Every write appends an update row, sets `tasks.description` to the new projection, and bumps `tasks.updated_at` (#7). Permissions are inherited from the task/project policy (#29): read = project access, write = task owner or assignee.
+
+**Reasoning**: A dedicated resource mirrors the move endpoint (#52), gives Phase 18's WebSocket sync the same durable model, and keeps `tasks.description` as a read projection without overloading the task resource. (Phase 17.)
+
+### 57. PATCH /tasks/{id} no longer accepts description
+
+**Question**: After the document path exists, can `PATCH /tasks/{id}` still write `description`?
+
+**Decision**: No. `PATCH /tasks/{id}` rejects a `description` field with `400` (validation error directing clients to the description endpoint). All description writes go exclusively through the document path, and unrelated metadata/status PATCHes leave the existing `tasks.description` projection untouched. The frontend TaskModal and any description-via-PATCH tests are updated to use `GET`/`PUT /tasks/{id}/description`.
+
+**Reasoning**: Enforces decision #25 as a single hard-edged writer instead of a quietly-rerouted field, preventing a scalar overwrite from ever bypassing the CRDT update log. (Phase 17.)
+
+### 58. Server treats CRDT updates as opaque, Phase 17 writes text updates (implementer)
+
+**Question**: What is in `collab_document_updates.payload`, and does the server interpret it?
+
+**Decision**: The server never merges CRDT state (decision #4's reasoning: it is a persistence coordinator, not a text-merge authority). `payload` is an opaque `bytea` plus a `kind` discriminator. Phase 17's REST path writes `kind='text'` updates whose payload is the full new Markdown and whose projection/snapshot is that text. Phase 18 adds `kind='yjs'` binary updates over WebSocket without a schema migration; the writer always supplies the text projection. Phase 17 implements the count-based part of #23: snapshot every 100 updates and retain a 1000-update safety tail. The time/age-based snapshot and retention triggers remain a future async-worker refinement.
+
+**Reasoning**: Keeping updates opaque honors #4/#5, avoids committing an immature Go Yjs decoder before Phase 18 needs it, and makes the durable model and policies testable now with simple text updates. (Phase 17.)
+
 ## Distributed Collaboration Scope
 
-### Implemented Through Phase 16
+### Implemented Through Phase 17
 
 The codebase currently includes:
 
@@ -492,13 +516,14 @@ The codebase currently includes:
 - refetch-on-event board convergence using authoritative REST queries
 - LexoRank-style server-owned task ordering per project/status column with column rebalance
 - drag/drop (`@dnd-kit`) status/reorder sync via the `POST /tasks/{id}/move` REST commit plus a `task.moved` realtime broadcast
+- collaborative task-description document model (`collab_documents` + append-only `collab_document_updates`), lazily created from the scalar description, with count-based snapshot/compaction and `tasks.description` as the projection; dedicated `GET`/`PUT /tasks/{id}/description` endpoints and `PATCH` no longer accepting or rewriting `description`
 - local Docker Compose support for Postgres, Redis, API, collab, worker, frontend, Prometheus, and Grafana
 
 ### Remaining V1 Target Scope
 
 The remaining distributed-collaboration roadmap includes:
 
-- collaborative Markdown task descriptions using CRDT documents
+- the collaborative Markdown editor UI with WebSocket sync, ACKs, presence, cursors, and reconnect (Phase 18)
 - task-scoped flat comments with realtime broadcasts
 - Redis-backed presence, cursor, and typing state
 - in-app notifications from async outbox processing

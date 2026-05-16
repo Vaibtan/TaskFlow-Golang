@@ -15,6 +15,7 @@ type TaskModalProps = {
   onSubmit: (payload: {
     title: string
     description: string
+    descriptionChanged: boolean
     priority: string
     assignee_id?: string
     due_date?: string
@@ -32,7 +33,7 @@ export function TaskModal({
   onSubmit,
 }: TaskModalProps) {
   const [title, setTitle] = useState(task?.title ?? '')
-  const [description, setDescription] = useState(task?.description ?? '')
+  const [descriptionDraft, setDescriptionDraft] = useState<string | null>(null)
   const [priority, setPriority] = useState<'low' | 'medium' | 'high'>(task?.priority ?? 'medium')
   const [status, setStatus] = useState<'todo' | 'in_progress' | 'done'>(task?.status ?? 'todo')
   const [dueDate, setDueDate] = useState(task?.due_date ?? '')
@@ -43,20 +44,40 @@ export function TaskModal({
 
   const isOwner = projectOwnerId === currentUserId
 
+  const descriptionQuery = useQuery({
+    queryKey: ['task-description', task?.id],
+    queryFn: () => api.getDescription(token, task!.id),
+    enabled: openMode === 'edit' && Boolean(task?.id),
+  })
+
   const userSearch = useQuery({
     queryKey: ['user-search', assigneeQuery],
     queryFn: () => api.searchUsers(token, assigneeQuery),
     enabled: assigneeQuery.trim().length >= 2,
   })
 
+  const descriptionBase = descriptionQuery.data?.text ?? task?.description ?? ''
+  const description = descriptionDraft ?? descriptionBase
+  const isLoadingDescription = openMode === 'edit' && descriptionQuery.isLoading
+  const submitLabel = isSubmitting
+    ? 'Saving...'
+    : isLoadingDescription
+      ? 'Loading...'
+      : openMode === 'create'
+        ? 'Create task'
+        : 'Save changes'
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (isLoadingDescription) return
+
     setServerError(null)
     setIsSubmitting(true)
     try {
       await onSubmit({
         title,
         description,
+        descriptionChanged: description !== descriptionBase,
         priority,
         status,
         due_date: dueDate || undefined,
@@ -84,9 +105,19 @@ export function TaskModal({
           <textarea
             className="input min-h-28 resize-none"
             value={description}
-            onChange={(event) => setDescription(event.target.value)}
+            onChange={(event) => {
+              setDescriptionDraft(event.target.value)
+            }}
           />
         </label>
+        {isLoadingDescription ? (
+          <div className="text-sm text-[var(--text-muted)]">Loading latest description...</div>
+        ) : null}
+        {openMode === 'edit' && descriptionQuery.isError ? (
+          <div className="rounded-2xl border border-amber-300/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
+            Could not load the latest description. Saving will use the current card text.
+          </div>
+        ) : null}
 
         <div className="grid gap-4 sm:grid-cols-2">
           <label className="block">
@@ -183,8 +214,8 @@ export function TaskModal({
           <button type="button" className="button-secondary" onClick={onClose}>
             Cancel
           </button>
-          <button type="submit" className="button-primary" disabled={isSubmitting}>
-            {isSubmitting ? 'Saving...' : openMode === 'create' ? 'Create task' : 'Save changes'}
+          <button type="submit" className="button-primary" disabled={isSubmitting || isLoadingDescription}>
+            {submitLabel}
           </button>
         </div>
       </form>
