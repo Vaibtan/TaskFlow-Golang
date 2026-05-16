@@ -42,6 +42,7 @@ type TaskSummary struct {
 	ProjectID   uuid.UUID  `json:"project_id"`
 	AssigneeID  *uuid.UUID `json:"assignee_id"`
 	CreatedBy   uuid.UUID  `json:"created_by"`
+	Rank        string     `json:"rank"`
 	DueDate     *string    `json:"due_date"`
 	CreatedAt   time.Time  `json:"created_at"`
 	UpdatedAt   time.Time  `json:"updated_at"`
@@ -213,10 +214,10 @@ func (s *Service) Detail(ctx context.Context, identity auth.Identity, projectID 
 
 	rows, err := s.db.Query(ctx, `
 		select id, title, coalesce(description, ''), status, priority, project_id, assignee_id, created_by,
-		       coalesce(to_char(due_date, 'YYYY-MM-DD'), ''), created_at, updated_at
+		       coalesce(to_char(due_date, 'YYYY-MM-DD'), ''), created_at, updated_at, rank
 		from tasks
 		where project_id = $1
-		order by created_at desc, id desc
+		order by status, rank, created_at desc, id desc
 	`, projectID)
 	if err != nil {
 		return ProjectDetail{}, err
@@ -238,6 +239,7 @@ func (s *Service) Detail(ctx context.Context, identity auth.Identity, projectID 
 			&task.DueDate,
 			&task.CreatedAt,
 			&task.UpdatedAt,
+			&task.Rank,
 		); err != nil {
 			return ProjectDetail{}, err
 		}

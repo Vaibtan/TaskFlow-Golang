@@ -12,7 +12,7 @@ This is not a feature-maximization exercise. The system should feel intentionall
 - Frontend is React + TypeScript with React Router, server-state management for cached queries and optimistic mutations, and `shadcn/ui` + Tailwind for explicit UI composition.
 - PostgreSQL is containerized only. No host-installed database is part of the supported local or review workflow.
 - Docker Compose is the primary runtime path and must bring up database, API, frontend, and migration/seed flow with zero manual database setup.
-- Real-time updates are an architectural seam only, not a committed v1 implementation.
+- The original assignment baseline did not require realtime. The post-assignment roadmap now implements realtime incrementally through Redis, a separate collaboration gateway, a worker relay, and live board updates.
 - TDD is mandatory for implementation. Delivery will follow vertical red-green-refactor slices, not horizontal layer-by-layer buildout.
 - The assignment ships as a modular monolith, but the long-term platform direction is a distributed system with a strong Postgres-backed write core and separately scalable realtime, search, notification, and analytics planes.
 - Detailed post-assignment collaboration decisions are recorded in [design-decisions.md](design-decisions.md) and should be treated as the decision log for future sessions.
@@ -20,8 +20,13 @@ This is not a feature-maximization exercise. The system should feel intentionall
 ## Product and Domain Model
 
 - `User`: `id`, `name`, `email`, `password_hash`, `created_at`
-- `Project`: `id`, `name`, `description`, `owner_id`, `created_at`
+- `Workspace`: `id`, `name`, `owner_id`, `is_personal`, `created_at`
+- `WorkspaceMember`: `workspace_id`, `user_id`, `role`, `created_at`
+- `WorkspaceInvite`: `id`, `workspace_id`, `email`, `role`, `invited_by`, `status`, `created_at`
+- `Project`: `id`, `workspace_id`, `name`, `description`, `owner_id`, `created_at`, `event_seq`
 - `Task`: `id`, `title`, `description`, `status`, `priority`, `project_id`, `assignee_id`, `created_by`, `due_date`, `created_at`, `updated_at`
+- `ProjectEvent`: `id`, `project_id`, `sequence`, `event_type`, `actor_id`, `payload`, `occurred_at`
+- `OutboxEvent`: `id`, `event_id`, `aggregate_type`, `aggregate_id`, `event_type`, `payload`, `created_at`, `published_at`, `attempts`
 
 ### Authorization model
 
@@ -33,11 +38,12 @@ This is not a feature-maximization exercise. The system should feel intentionall
 - Task deletion is allowed for project owner or task creator.
 - `401` is reserved for unauthenticated requests. `403` is reserved for authenticated but forbidden actions.
 
-### Assignment model
+### Assignment baseline model
 
 - Task assignment uses a lightweight authenticated user search API.
-- No separate membership or invite system exists in v1.
-- Project participation is derived from ownership and assigned work.
+- The original assignment baseline had no separate membership or invite system.
+- Project participation was derived from ownership and assigned work.
+- The current post-assignment system adds explicit workspace membership and workspace-scoped invites while preserving the legacy owner/assignee access paths. The detailed source of truth is [design-decisions.md](design-decisions.md).
 
 ## Public APIs and Interfaces
 
@@ -48,12 +54,24 @@ This is not a feature-maximization exercise. The system should feel intentionall
 - `GET /projects/:id`
 - `PATCH /projects/:id`
 - `DELETE /projects/:id`
+- `GET /projects/:id/events?after=&limit=`
 - `GET /projects/:id/tasks?status=&assignee=&page=&limit=`
 - `POST /projects/:id/tasks`
 - `PATCH /tasks/:id`
 - `DELETE /tasks/:id`
 - `GET /projects/:id/stats`
+- `GET /projects/:id/insights?window=7d|30d|90d`
 - `GET /users?query=`
+- `GET /workspaces`
+- `POST /workspaces`
+- `GET /workspaces/:id/members`
+- `POST /workspaces/:id/members`
+- `GET /workspaces/:id/invites`
+- `POST /workspaces/:id/invites`
+- `GET /healthz`
+- `GET /readyz`
+- `GET /metrics`
+- `WS /ws?token=<jwt>` through the frontend same-origin proxy, backed by the collab gateway
 
 ### Response rules
 
@@ -71,7 +89,11 @@ This is not a feature-maximization exercise. The system should feel intentionall
 - **Projects module**: list/detail/create/update/delete, visibility rules, stats aggregation
 - **Tasks module**: create/update/delete, task policy enforcement, status transitions, task filters
 - **Users module**: assignee search
-- **Platform module**: config, DB lifecycle, migrations, seeding, logging, HTTP server, graceful shutdown
+- **Workspaces module**: personal workspace provisioning, workspace list/create, member management, invite creation
+- **Events module**: typed project event constructors, per-project sequence allocation, transactional outbox writes
+- **Relay worker**: outbox polling with `SKIP LOCKED`, Redis publication, publish retry attempts, relay metrics
+- **Collab gateway**: JWT WebSocket auth, project subscription authorization, Redis-driven fanout, bounded send queues
+- **Platform module**: config, DB lifecycle, migrations, seeding, logging, HTTP server, graceful shutdown, Redis bus abstraction, operational endpoints
 
 - **Session frontend module**: auth screens, token persistence, current-user state, protected routes
 - **Projects workspace module**: projects list, project detail, board layout, filters, stats display
@@ -180,13 +202,16 @@ The post-assignment v1 collaboration roadmap extends TaskFlow into a local-first
 
 ### Collaboration data model
 
-Future migrations should add these durable models:
+Already-added durable models:
 
 - `workspaces`
 - `workspace_members`
 - `workspace_invites`
-- `project_events` or `workspace_events`
+- `project_events`
 - `outbox_events`
+
+Future migrations should add these durable models:
+
 - `collab_documents`
 - `collab_document_updates`
 - `task_comments`

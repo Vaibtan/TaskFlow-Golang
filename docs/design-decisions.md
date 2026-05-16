@@ -364,9 +364,119 @@ The guiding principle is to keep transactional project/task/workspace writes sim
 
 **Reasoning**: Subscription authorization and collaboration depend on correct tenant and permission boundaries. Durable event shape should exist before realtime delivery. Realtime UI should be added after replay and catch-up semantics are in place.
 
-## Current V1 Collaboration Scope
+## Implementation Interview Decisions (Phases 12–16)
 
-V1 includes:
+These decisions were settled while building the phased roadmap: some confirmed through implementation-time interviews with the maintainer (43–49, 52–53), others made by the implementer during a phase or hardened during post-implementation review (50–51, 54–55). They refine the higher-level decisions above with concrete, hard-to-reverse choices and are equally binding for future sessions.
+
+### 43. Default workspace for new projects
+
+**Question**: When a user creates a project without specifying a workspace, where does it go?
+
+**Decision**: New projects default to the creator's personal workspace. An explicit `workspace_id` is optional and is accepted only if the caller is an `owner`, `admin`, or `member` of that workspace; `viewer`s and non-members cannot create projects there.
+
+**Reasoning**: Keeps the existing single-user create flow working unchanged while making workspace placement explicit and authorized when used. (Phase 12.)
+
+### 44. Workspace authorization model
+
+**Question**: How does workspace membership interact with the existing owner/assignee project authorization?
+
+**Decision**: Gate-access-only (additive) authorization. Workspace membership *widens* project visibility and task-create rights; `viewer` is read-only; the legacy owner and task-assignee access paths are preserved. For task creation, explicit workspace membership is authoritative over a legacy assignee relationship (a `viewer` who is also an assignee still cannot create).
+
+**Reasoning**: Adds tenancy without breaking any previously valid access, and avoids a viewer escalating through the legacy assignee path. (Phase 12.)
+
+### 45. Workspace backfill scope
+
+**Question**: Which existing users and rows get migrated into workspaces?
+
+**Decision**: Every existing user receives a personal workspace via migration, and existing projects are attached to their owner's personal workspace. An assignee→workspace-member backfill is explicitly excluded.
+
+**Reasoning**: Guarantees a valid tenant for all current data without over-granting: turning task assignees into workspace members would silently widen access beyond the original project relationship. (Phase 12.)
+
+### 46. Sequenced vs. relayable event scope
+
+**Question**: Which events go into the per-project sequenced replay stream vs. the relayable outbox?
+
+**Decision**: `project_events` (per-project monotonic sequence) carries `task.created`, `task.updated`, `task.deleted`, and `project.updated`. `outbox_events` carries relayable lifecycle/membership events (`project.created`, `project.deleted`, `workspace.member_added`, `workspace.invite_created`). Membership and invite changes are outbox-only — there is no second sequenced stream for them. The pre-existing `task_events` table remains analytics/activity data and is not the realtime replay stream. Relay envelopes for sequenced project events must include the project `sequence`; outbox-only lifecycle/workspace events may omit it.
+
+**Reasoning**: Board replay needs ordering, sequence numbers, and a stable payload contract; lifecycle/membership events only need at-least-once relay. A single sequenced stream per project is sufficient for v1. (Phase 13.)
+
+### 47. WebSocket authentication transport
+
+**Question**: How does the JWT reach the collaboration gateway at connect time?
+
+**Decision**: The gateway accepts the JWT via the `Authorization: Bearer <jwt>` header, falling back to a `?token=<jwt>` query parameter. Browser clients use the query parameter because the native WebSocket API cannot set headers. A short-lived connection ticket may replace the query parameter later.
+
+**Reasoning**: Header is preferred for non-browser/test clients; the query-param fallback keeps the browser path working in v1 without a ticket-exchange step. Accepted log-exposure tradeoff for local v1. (Phase 14.)
+
+### 48. Outbox relay placement
+
+**Question**: Where does the outbox→Redis relay run?
+
+**Decision**: The relay runs as a separate worker process (`cmd/worker`) and is the single publisher between the API write path and Redis. The collaboration gateway only consumes Redis. The relay is not embedded in the gateway or the API.
+
+**Reasoning**: A single dedicated publisher avoids duplicate fan-out when multiple gateway instances run, keeps realtime delivery decoupled from the API write path, and is the natural home for the later notifications worker. (Phase 14.)
+
+### 49. Realtime board apply strategy
+
+**Question**: How do committed project events update the board UI?
+
+**Decision**: Refetch-on-event (authoritative). A deduplicated event triggers a 150 ms debounced invalidation of the project detail, task list, project stats, and project insights React Query caches so the board refetches authoritative state; the client does not optimistically patch the cache from event payloads. Events are deduped by `event_id` and ordered by project `sequence`; reconnect uses replay with snapshot fallback.
+
+**Reasoning**: Event payloads are partial task snapshots; refetching avoids partial-card rendering and reuses the existing query/invalidation model, at the cost of one extra fetch per event burst. (Phase 15.)
+
+### 50. Browser WebSocket route
+
+**Question**: How should the browser reach the collaboration gateway in local Docker and later production-like deployments?
+
+**Decision**: The frontend uses a same-origin `/ws` WebSocket route. The frontend Nginx container proxies exact `/ws` requests to the `collab` service with WebSocket upgrade headers and long read/send timeouts. Browser clients send the JWT as `?token=<jwt>` on that route.
+
+**Reasoning**: Same-origin WebSocket routing avoids CORS and mixed-content problems, keeps the frontend deployment model simple, and preserves the Phase 14 gateway auth contract. (Phase 15.)
+
+### 51. Board reconnect and sequence-gap behavior
+
+**Question**: How should the board client handle first connect, reconnect, duplicates, and sequence gaps?
+
+**Decision**: The board client subscribes after the project snapshot has loaded, tracks the last seen project sequence, dedupes by `event_id`, ignores stale sequence numbers, and detects gaps. Reconnect calls `GET /api/projects/:id/events?after=<lastSeq>`. Contiguous replay is applied through the same debounced refetch path; gaps or unavailable replay trigger snapshot fallback. On first connect, if catch-up returns events, the client forces a snapshot resync instead of silently advancing the cursor, because the initial REST snapshot has no sequence watermark.
+
+**Reasoning**: Without a snapshot sequence watermark, silently adopting `latest_sequence` can miss events committed between the initial REST snapshot and the WebSocket subscription. Conservative resync keeps correctness while preserving the simple authoritative refetch strategy. (Phase 15.)
+
+### 52. Task move/reorder API shape
+
+**Question**: How is a board move/reorder (status change + position within a column) written?
+
+**Decision**: A dedicated `POST /tasks/{id}/move` endpoint with body `{ status, previous_task_id, next_task_id }`. `previous_task_id`/`next_task_id` are the neighbor tasks the moved task should land between in the target status column; either may be null to mean the top or bottom edge. The server computes the canonical LexoRank-style rank transactionally — clients never send a rank. The response is the updated task (including its `rank`); the move emits a `task.moved` project event plus outbox entry through the existing events/relay/collab pipeline. `PATCH /tasks/{id}` is unchanged and never writes `rank`.
+
+**Reasoning**: Keeps reorder intent separate from field edits, preserves the single REST write path (#12), and gives an explicit, hard-to-misuse contract for the server-owned rank (#26/#27). Neighbor context (rather than an absolute index or client rank) is what survives concurrent boards. (Phase 16.)
+
+### 53. Board drag/drop frontend implementation
+
+**Question**: How is the board drag/drop UI built on the frontend?
+
+**Decision**: Use `@dnd-kit/core` + `@dnd-kit/sortable`. Drag end derives the target status column and the previous/next task ids from the drop position and calls the move endpoint; board convergence (local and remote) is via the existing refetch-on-event path (#49). The client never holds or sends a canonical rank.
+
+**Reasoning**: Accessible keyboard/touch drag/drop out of the box; the small added dependency is justified versus hand-rolling accessible DnD. Reusing the refetch-on-event path keeps the apply model consistent with Phase 15. (Phase 16.)
+
+### 54. Deterministic rank computation and rebalance (implementer)
+
+**Question**: How are concurrent same-gap moves made deterministic and distinct, and how is unbounded rank growth bounded?
+
+**Decision**: The move transaction first locks the project row (the same row that gates the event sequence in `RecordProjectEvent`), serializing all concurrent moves in a project. The new rank is anchored on the `previous` task and the **live successor rank** queried from the column inside the transaction (the client-supplied `next_task_id` is validated for a coherent request but is not used as the upper bound), so a serialized second move into the same gap sees the first move's committed rank as its successor and gets a distinct rank. If the computed rank would exceed `maxRankLength` (16) or no rank exists between the bounds, the column is rebalanced in the same transaction: every task in the (project, status) column is renumbered with fresh evenly spaced fixed-width ranks in current order, splicing the moved task into its requested slot.
+
+**Reasoning**: Per-project serialization plus a live-successor bound gives deterministic distinct ranks under concurrency without CRDTs (#26) and without trusting stale client neighbour context. A bounded length with a transactional renumber keeps rank strings short and indexes healthy; rebalance is rare under normal drag/drop and cheap when it happens. (Phase 16.)
+
+### 55. Rank integrity hardening (post-review)
+
+**Question**: What additional invariants keep server-owned ranks correct under all task write paths and a partial board?
+
+**Decision**: (a) A unique index `uq_tasks_project_status_rank (project_id, status, rank)` is enforced (migration `000006`, which first re-normalizes existing ranks to evenly spaced values). (b) Every task write that allocates or relocates a rank — `Create`, `Update` (on status change), `Move`, and `Delete` — first takes the project-row lock, so rank allocation (including concurrent creates) is serialized per project, not just moves. (c) `PATCH /tasks/{id}` that changes status reassigns the task an end-of-column rank in the new status column and returns `rank`; non-status PATCHes leave `rank` unchanged. (d) `rebalanceColumn` renumbers in two phases — first to per-row unique temporary ranks, then to the final spaced ranks — so the unique index never sees a transient collision. (e) The frontend enables drag/drop only on the full, unfiltered, first-page project-detail board (`canReorderBoard = useProjectDetailTasks`); filtered or paginated boards disable DnD because neighbour context cannot be derived from a partial column. Frontend `Task.rank` is required.
+
+**Reasoning**: The unique index makes any duplicate-rank regression a hard failure instead of silent disorder; per-project serialization closes the concurrent-create race; status-change re-ranking prevents a PATCHed task from carrying a foreign column's rank; two-phase rebalance keeps the new constraint satisfiable; disabling partial-board DnD prevents wrong neighbour computation. (Phase 16, post-implementation review.)
+
+## Distributed Collaboration Scope
+
+### Implemented Through Phase 16
+
+The codebase currently includes:
 
 - workspace and membership model
 - workspace-scoped invites
@@ -374,16 +484,25 @@ V1 includes:
 - transactional outbox
 - Redis pub/sub for low-latency fanout
 - separate WebSocket collab service
-- live board updates for task create/update/delete/move
-- drag/status sync via REST commit plus realtime broadcast
-- LexoRank-style task ordering
+- separate outbox relay worker
+- same-origin frontend `/ws` proxy to the collab gateway
+- live board updates for task create/update/delete events (status moves delivered via `task.updated`)
+- reconnect/catch-up with replay and snapshot fallback for board events
+- idempotent board client dedupe by event ID and sequence
+- refetch-on-event board convergence using authoritative REST queries
+- LexoRank-style server-owned task ordering per project/status column with column rebalance
+- drag/drop (`@dnd-kit`) status/reorder sync via the `POST /tasks/{id}/move` REST commit plus a `task.moved` realtime broadcast
+- local Docker Compose support for Postgres, Redis, API, collab, worker, frontend, Prometheus, and Grafana
+
+### Remaining V1 Target Scope
+
+The remaining distributed-collaboration roadmap includes:
+
 - collaborative Markdown task descriptions using CRDT documents
 - task-scoped flat comments with realtime broadcasts
 - Redis-backed presence, cursor, and typing state
-- reconnect/catch-up with replay and snapshot fallback
 - in-app notifications from async outbox processing
 - Redis-backed rate limiting for REST and WebSocket paths
-- local Docker Compose support for all new components
 
 V1 excludes:
 

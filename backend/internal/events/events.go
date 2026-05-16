@@ -34,6 +34,7 @@ const (
 const (
 	TypeTaskCreated            = "task.created"
 	TypeTaskUpdated            = "task.updated"
+	TypeTaskMoved              = "task.moved"
 	TypeTaskDeleted            = "task.deleted"
 	TypeProjectCreated         = "project.created"
 	TypeProjectUpdated         = "project.updated"
@@ -68,6 +69,7 @@ type TaskSnapshot struct {
 	Priority   string
 	AssigneeID *uuid.UUID
 	DueDate    *string
+	Rank       string
 }
 
 func (s TaskSnapshot) payload() map[string]any {
@@ -86,6 +88,7 @@ func (s TaskSnapshot) payload() map[string]any {
 		"priority":    s.Priority,
 		"assignee_id": assignee,
 		"due_date":    dueDate,
+		"rank":        s.Rank,
 	}
 }
 
@@ -102,6 +105,10 @@ func TaskCreated(projectID, actor uuid.UUID, task TaskSnapshot) ProjectEvent {
 
 func TaskUpdated(projectID, actor uuid.UUID, task TaskSnapshot) ProjectEvent {
 	return ProjectEvent{ProjectID: projectID, Type: TypeTaskUpdated, ActorID: actorPtr(actor), Payload: task.payload()}
+}
+
+func TaskMoved(projectID, actor uuid.UUID, task TaskSnapshot) ProjectEvent {
+	return ProjectEvent{ProjectID: projectID, Type: TypeTaskMoved, ActorID: actorPtr(actor), Payload: task.payload()}
 }
 
 func TaskDeleted(projectID, actor, taskID uuid.UUID, title string) ProjectEvent {

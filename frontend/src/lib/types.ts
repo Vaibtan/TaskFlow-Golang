@@ -22,6 +22,7 @@ export type Task = {
   project_id: string
   assignee_id: string | null
   created_by: string
+  rank: string
   due_date: string | null
   created_at: string
   updated_at: string

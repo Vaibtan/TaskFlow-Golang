@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -41,6 +41,7 @@ function makeTask(id: string, title: string, status: Task['status'] = 'todo'): T
     project_id: 'proj-1',
     assignee_id: null,
     created_by: 'user-1',
+    rank: id,
     due_date: null,
     created_at: '2026-05-16T00:00:00Z',
     updated_at: '2026-05-16T00:00:00Z',
@@ -175,5 +176,16 @@ describe('ProjectDetailPage realtime board', () => {
     emitEvent(socket, deleted) // duplicate event_id must be ignored
 
     await waitFor(() => expect(screen.queryByText('Original task')).not.toBeInTheDocument())
+  })
+
+  it('marks drag ordering unavailable when the board is filtered', async () => {
+    renderBoard()
+    expect(await screen.findByText('Original task')).toBeInTheDocument()
+
+    fireEvent.change(screen.getByLabelText('Filter by status'), { target: { value: 'done' } })
+
+    expect(
+      await screen.findByText('Drag ordering is available only on the unfiltered board.'),
+    ).toBeInTheDocument()
   })
 })

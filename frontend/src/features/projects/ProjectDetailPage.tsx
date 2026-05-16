@@ -1,11 +1,29 @@
+import {
+  DndContext,
+  KeyboardSensor,
+  PointerSensor,
+  closestCorners,
+  useDroppable,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from '@dnd-kit/core'
+import {
+  SortableContext,
+  sortableKeyboardCoordinates,
+  useSortable,
+  verticalListSortingStrategy,
+} from '@dnd-kit/sortable'
+import { CSS } from '@dnd-kit/utilities'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useMemo, useState } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 
 import { api, ApiError } from '../../lib/api'
 import type { ProjectInsights, Task } from '../../lib/types'
 import { useSession } from '../auth/session'
 import { TaskModal } from '../tasks/TaskModal'
+import { computeMovePayload, type BoardColumn, type MovePayload } from './boardMove'
 import { useProjectRealtime } from './useProjectRealtime'
 
 type TaskListData = {
@@ -30,11 +48,11 @@ export function ProjectDetailPage() {
   const { token, user } = useSession()
   const [filters, setFilters] = useState({ status: '', assignee: '', page: 1 })
   const [modalState, setModalState] = useState<{ mode: 'create' | 'edit'; task?: Task } | null>(null)
-  const [draggingTaskId, setDraggingTaskId] = useState<string | null>(null)
   const [inlineError, setInlineError] = useState<string | null>(null)
   const [activeView, setActiveView] = useState<'board' | 'insights'>('board')
   const [insightsWindow, setInsightsWindow] = useState<'7d' | '30d' | '90d'>('30d')
   const useProjectDetailTasks = activeView === 'board' && !filters.status && !filters.assignee && filters.page === 1
+  const canReorderBoard = useProjectDetailTasks
 
   const projectQuery = useQuery({
     queryKey: ['project', projectId],
@@ -140,6 +158,27 @@ export function ProjectDetailPage() {
     onSuccess: () => navigate('/projects'),
   })
 
+  // The server owns the canonical rank; the client only sends the move
+  // intent and converges via the authoritative refetch-on-event path
+  // (no optimistic rank patch).
+  const moveMutation = useMutation({
+    mutationFn: ({ taskId, payload }: { taskId: string; payload: MovePayload }) =>
+      api.moveTask(token!, taskId, payload),
+    onError: (error) => {
+      setInlineError(
+        error instanceof ApiError ? error.message : 'Could not move the task. The board will refresh.',
+      )
+    },
+    onSettled: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['tasks', projectId] }),
+        queryClient.invalidateQueries({ queryKey: ['project', projectId] }),
+        queryClient.invalidateQueries({ queryKey: ['project-stats', projectId] }),
+        queryClient.invalidateQueries({ queryKey: ['project-insights', projectId] }),
+      ])
+    },
+  })
+
   const taskData = useProjectDetailTasks
     ? {
         tasks: projectQuery.data?.tasks ?? [],
@@ -162,6 +201,43 @@ export function ProjectDetailPage() {
   const assigneeOptions = statsQuery.data?.by_assignee ?? []
   const isOwner = projectQuery.data?.owner_id === user?.id
   const throughputMax = Math.max(...(insightsQuery.data?.throughput.map((point) => point.completed) ?? [1]))
+
+  const boardColumns = useMemo<BoardColumn[]>(
+    () => groupedTasks.map((column) => ({ status: column.id, tasks: column.tasks })),
+    [groupedTasks],
+  )
+
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  )
+
+  const handleDragEnd = (event: DragEndEvent) => {
+    if (!canReorderBoard) return
+
+    const { active, over } = event
+    if (!over) return
+    const activeId = String(active.id)
+    const overId = String(over.id)
+
+    let targetStatus: Task['status']
+    let targetIndex: number
+    if (overId.startsWith('col:')) {
+      targetStatus = overId.slice(4) as Task['status']
+      const column = boardColumns.find((item) => item.status === targetStatus)
+      targetIndex = column ? column.tasks.filter((task) => task.id !== activeId).length : 0
+    } else {
+      const column = boardColumns.find((item) => item.tasks.some((task) => task.id === overId))
+      if (!column) return
+      targetStatus = column.status
+      targetIndex = column.tasks.findIndex((task) => task.id === overId)
+    }
+
+    const payload = computeMovePayload(boardColumns, activeId, targetStatus, targetIndex)
+    if (!payload) return
+    setInlineError(null)
+    moveMutation.mutate({ taskId: activeId, payload })
+  }
 
   return (
     <div className="space-y-6">
@@ -347,20 +423,22 @@ export function ProjectDetailPage() {
                 {taskData && taskData.tasks.length === 0 ? (
                   <SurfaceMessage message="No tasks match the current filters." />
                 ) : null}
+                {taskData?.tasks.length && !canReorderBoard ? (
+                  <SurfaceMessage message="Drag ordering is available only on the unfiltered board." />
+                ) : null}
 
                 {taskData?.tasks.length ? (
                   <>
+                    <DndContext
+                      sensors={sensors}
+                      collisionDetection={closestCorners}
+                      onDragEnd={handleDragEnd}
+                    >
                     <div className="mt-6 grid gap-4 xl:grid-cols-3">
                       {groupedTasks.map((column) => (
                         <div
                           key={column.id}
                           className="rounded-[24px] border border-[var(--border)] bg-[var(--panel)] p-4"
-                          onDragOver={(event) => event.preventDefault()}
-                          onDrop={() => {
-                            if (!draggingTaskId) return
-                            taskMutation.mutate({ taskId: draggingTaskId, payload: { status: column.id } })
-                            setDraggingTaskId(null)
-                          }}
                         >
                           <div className="mb-4 flex items-center justify-between">
                             <div>
@@ -374,15 +452,15 @@ export function ProjectDetailPage() {
                             </span>
                           </div>
 
+                          <ColumnDroppable status={column.id} disabled={!canReorderBoard}>
+                            <SortableContext
+                              items={column.tasks.map((task) => task.id)}
+                              strategy={verticalListSortingStrategy}
+                            >
                           <div className="space-y-3">
                             {column.tasks.length ? (
                               column.tasks.map((task) => (
-                                <article
-                                  key={task.id}
-                                  draggable
-                                  onDragStart={() => setDraggingTaskId(task.id)}
-                                  className="rounded-[22px] border border-[var(--border)] bg-[var(--surface)] p-4 shadow-lg shadow-slate-950/5"
-                                >
+                                <SortableCard key={task.id} id={task.id} disabled={!canReorderBoard}>
                                   <div className="flex items-start justify-between gap-3">
                                     <div>
                                       <h3 className="font-medium text-[var(--text-strong)]">{task.title}</h3>
@@ -434,7 +512,7 @@ export function ProjectDetailPage() {
                                       </button>
                                     ) : null}
                                   </div>
-                                </article>
+                                </SortableCard>
                               ))
                             ) : (
                               <div className="rounded-[20px] border border-dashed border-[var(--border)] px-4 py-8 text-center text-sm text-[var(--text-muted)]">
@@ -442,9 +520,12 @@ export function ProjectDetailPage() {
                               </div>
                             )}
                           </div>
+                            </SortableContext>
+                          </ColumnDroppable>
                         </div>
                       ))}
                     </div>
+                    </DndContext>
 
                     <div className="mt-5 flex items-center justify-end gap-3">
                       <button
@@ -714,6 +795,42 @@ function InsightsPanel({
         </div>
       </div>
     </div>
+  )
+}
+
+function ColumnDroppable({
+  status,
+  disabled,
+  children,
+}: {
+  status: string
+  disabled: boolean
+  children: ReactNode
+}) {
+  const { setNodeRef } = useDroppable({ id: `col:${status}`, disabled })
+  return (
+    <div ref={setNodeRef} className="min-h-[12px]">
+      {children}
+    </div>
+  )
+}
+
+function SortableCard({ id, disabled, children }: { id: string; disabled: boolean; children: ReactNode }) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id, disabled })
+  return (
+    <article
+      ref={setNodeRef}
+      style={{
+        transform: CSS.Transform.toString(transform),
+        transition,
+        opacity: isDragging ? 0.5 : undefined,
+      }}
+      {...attributes}
+      {...listeners}
+      className="rounded-[22px] border border-[var(--border)] bg-[var(--surface)] p-4 shadow-lg shadow-slate-950/5"
+    >
+      {children}
+    </article>
   )
 }
 

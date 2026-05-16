@@ -400,7 +400,7 @@ func TestProjectsPaginationUsesStableOrderForSameTimestamp(t *testing.T) {
 	}
 }
 
-func TestTaskPaginationUsesStableOrderForSameTimestamp(t *testing.T) {
+func TestTaskPaginationUsesStableRankOrder(t *testing.T) {
 	server := newTestServer(t)
 
 	ownerToken := loginSeedUser(t, server)
@@ -414,11 +414,11 @@ func TestTaskPaginationUsesStableOrderForSameTimestamp(t *testing.T) {
 
 	if _, err := pool.Exec(context.Background(), `
 		insert into tasks (
-			id, title, description, status, priority, project_id, assignee_id, created_by, created_at, updated_at
+			id, title, description, status, priority, project_id, assignee_id, created_by, created_at, updated_at, rank
 		)
 		values
-			($1, 'Stable Task A', 'same timestamp', 'todo', 'medium', $3, $4, $4, $5, $5),
-			($2, 'Stable Task B', 'same timestamp', 'todo', 'medium', $3, $4, $4, $5, $5)
+			($1, 'Stable Task A', 'same timestamp', 'todo', 'medium', $3, $4, $4, $5, $5, '000001'),
+			($2, 'Stable Task B', 'same timestamp', 'todo', 'medium', $3, $4, $4, $5, $5, '000002')
 	`, firstID, secondID, projectID, ownerID, createdAt); err != nil {
 		t.Fatalf("insert stable tasks: %v", err)
 	}
@@ -452,11 +452,11 @@ func TestTaskPaginationUsesStableOrderForSameTimestamp(t *testing.T) {
 	if len(pageOne.Tasks) != 1 || len(pageTwo.Tasks) != 1 {
 		t.Fatalf("expected 1 task per page, got %+v and %+v", pageOne.Tasks, pageTwo.Tasks)
 	}
-	if pageOne.Tasks[0].ID != secondID.String() {
-		t.Fatalf("expected newest tie-break task %s on first page, got %s", secondID, pageOne.Tasks[0].ID)
+	if pageOne.Tasks[0].ID != firstID.String() {
+		t.Fatalf("expected lower-rank task %s on first page, got %s", firstID, pageOne.Tasks[0].ID)
 	}
-	if pageTwo.Tasks[0].ID != firstID.String() {
-		t.Fatalf("expected second task %s on second page, got %s", firstID, pageTwo.Tasks[0].ID)
+	if pageTwo.Tasks[0].ID != secondID.String() {
+		t.Fatalf("expected second task %s on second page, got %s", secondID, pageTwo.Tasks[0].ID)
 	}
 }
 

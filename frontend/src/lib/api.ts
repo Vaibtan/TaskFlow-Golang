@@ -104,6 +104,13 @@ export const api = {
   updateTask(token: string, taskId: string, payload: Record<string, unknown>) {
     return request<Task>(`/tasks/${taskId}`, { method: 'PATCH', token, body: payload })
   },
+  moveTask(
+    token: string,
+    taskId: string,
+    payload: { status: string; previous_task_id: string | null; next_task_id: string | null },
+  ) {
+    return request<Task>(`/tasks/${taskId}/move`, { method: 'POST', token, body: payload })
+  },
   deleteTask(token: string, taskId: string) {
     return request<void>(`/tasks/${taskId}`, { method: 'DELETE', token })
   },

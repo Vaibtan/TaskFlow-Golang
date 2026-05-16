@@ -18,6 +18,7 @@ func (s *Service) MountProjectRoutes(router chi.Router) {
 
 func (s *Service) MountTaskRoutes(router chi.Router) {
 	router.Patch("/{taskID}", s.handleUpdate)
+	router.Post("/{taskID}/move", s.handleMove)
 	router.Delete("/{taskID}", s.handleDelete)
 }
 
@@ -85,6 +86,29 @@ func (s *Service) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	task, err := s.Update(r.Context(), identity, taskID, req)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+
+	httpx.WriteJSON(w, http.StatusOK, task)
+}
+
+func (s *Service) handleMove(w http.ResponseWriter, r *http.Request) {
+	identity, _ := auth.IdentityFromContext(r.Context())
+	taskID, err := uuid.Parse(chi.URLParam(r, "taskID"))
+	if err != nil {
+		httpx.WriteError(w, r, httpx.NotFoundError())
+		return
+	}
+
+	var req MoveRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, r, httpx.ValidationError(map[string]string{"body": "is invalid"}))
+		return
+	}
+
+	task, err := s.Move(r.Context(), identity, taskID, req)
 	if err != nil {
 		httpx.WriteError(w, r, err)
 		return

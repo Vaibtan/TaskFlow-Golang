@@ -315,13 +315,13 @@ Add server-owned LexoRank-style task ordering inside each project/status column.
 
 ### Acceptance criteria
 
-- [ ] Tasks have a stable rank inside each project/status column
-- [ ] Board queries order by status and rank
-- [ ] Drag/drop sends target status and neighboring task context
-- [ ] Server computes rank; clients do not write canonical ranks directly
-- [ ] Concurrent inserts into the same gap result in deterministic distinct ranks
-- [ ] Realtime broadcasts `task.moved` after commit
-- [ ] Column rebalance is supported when ranks become too dense
+- [x] Tasks have a stable rank inside each project/status column
+- [x] Board queries order by status and rank
+- [x] Drag/drop sends target status and neighboring task context
+- [x] Server computes rank; clients do not write canonical ranks directly
+- [x] Concurrent inserts into the same gap result in deterministic distinct ranks
+- [x] Realtime broadcasts `task.moved` after commit
+- [x] Column rebalance is supported when ranks become too dense
 
 ---
 
