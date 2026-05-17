@@ -194,12 +194,25 @@ describe('ProjectDetailPage realtime board', () => {
     ).toBeInTheDocument()
   })
 
-  it('loads the latest description document when opening edit', async () => {
+  it('opens the collaborative editor and subscribes to the task document on edit', async () => {
     renderBoard()
     expect(await screen.findByText('Original task')).toBeInTheDocument()
+    await waitFor(() => expect(sockets.length).toBe(1))
 
     fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
 
-    expect(await screen.findByDisplayValue('Fresh document body')).toBeInTheDocument()
+    // The Phase 18 editor mounts and opens its own document subscription
+    // over the shared collab socket (description is no longer fetched
+    // into a textarea via REST).
+    expect(await screen.findByTestId('collab-editor')).toBeInTheDocument()
+    await waitFor(() => expect(sockets.length).toBe(2))
+    const docSocket = sockets[1]
+    docSocket.onopen?.()
+    await waitFor(() => {
+      const subscribed = docSocket.sent
+        .map((s) => JSON.parse(s))
+        .some((f) => f.type === 'doc.subscribe' && f.task_id === 't-1')
+      expect(subscribed).toBe(true)
+    })
   })
 })

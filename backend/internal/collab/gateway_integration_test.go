@@ -220,6 +220,29 @@ func TestRelayedEventReachesSubscriberAndStopsAfterUnsubscribe(t *testing.T) {
 	}
 }
 
+func TestSocketClosesWhenTokenExpires(t *testing.T) {
+	user := auth.Identity{UserID: uuid.New(), ExpiresAt: time.Now().Add(700 * time.Millisecond)}
+	ts := newGateway(t, fakeTokens{"tok": user}, fakeAuthz{}, redisbus.NewMemoryBus())
+	conn := dialAuthed(t, ts, "tok")
+
+	// The connection is usable before expiry.
+	sendFrame(t, conn, collab.Inbound{V: 1, Type: collab.TypeSubscribe, ProjectID: uuid.New().String()})
+	_ = readOutbound(t, conn) // subscribed or forbidden ack, either proves liveness
+
+	// After the token's exp the gateway must close the socket (#33); the
+	// client is expected to reconnect with a fresh token.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for {
+		if _, _, err := conn.Read(ctx); err != nil {
+			return // socket closed as required
+		}
+		if ctx.Err() != nil {
+			t.Fatal("socket was not closed after token expiry")
+		}
+	}
+}
+
 func TestSubscribeRejectsMalformedFrame(t *testing.T) {
 	user := auth.Identity{UserID: uuid.New()}
 	ts := newGateway(t, fakeTokens{"tok": user}, fakeAuthz{}, redisbus.NewMemoryBus())

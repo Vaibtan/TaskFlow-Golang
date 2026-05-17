@@ -338,7 +338,7 @@ Introduce the collaborative document model for task descriptions. Documents are 
 - [x] Opening the task description surface creates or loads the task description document
 - [x] Existing scalar descriptions initialize the first document snapshot
 - [x] Every content update is appended to `collab_document_updates`
-- [x] `collab_documents` stores latest snapshot metadata and text projection
+- [x] `collab_documents` stores latest typed snapshot metadata and text projection
 - [x] `tasks.description` is updated from the document projection
 - [x] REST description writes go through the collaborative document path
 - [x] Snapshot and compaction policy retains a safe update tail
@@ -355,13 +355,14 @@ Add the frontend collaborative Markdown editor and WebSocket protocol handling f
 
 ### Acceptance criteria
 
-- [ ] Editor connects to the collab gateway using the versioned WebSocket envelope
-- [ ] Document updates are acknowledged with durable sequence numbers
-- [ ] Multiple clients can edit the same task description concurrently
-- [ ] Cursor and typing state is visible while users are active
-- [ ] Presence expires automatically when clients disconnect unexpectedly
-- [ ] Token expiry closes the socket and reconnect uses the normal auth flow
-- [ ] Replay or snapshot fallback restores editor state after reconnect
+- [x] Editor connects to the collab gateway using the versioned WebSocket envelope
+- [x] Document updates are acknowledged with durable sequence numbers
+- [x] Multiple clients can edit the same task description concurrently
+- [x] WebSocket writes persist a full Yjs snapshot so new/reconnecting clients have a causal baseline
+- [x] Cursor and typing state is visible while users are active
+- [x] Presence expires automatically when clients disconnect unexpectedly
+- [x] Token expiry closes the socket and reconnect uses the normal auth flow
+- [x] Replay or snapshot fallback restores editor state after reconnect
 
 ---
 

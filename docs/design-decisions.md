@@ -364,9 +364,9 @@ The guiding principle is to keep transactional project/task/workspace writes sim
 
 **Reasoning**: Subscription authorization and collaboration depend on correct tenant and permission boundaries. Durable event shape should exist before realtime delivery. Realtime UI should be added after replay and catch-up semantics are in place.
 
-## Implementation Interview Decisions (Phases 12–17)
+## Implementation Interview Decisions (Phases 12–18)
 
-These decisions were settled while building the phased roadmap: some confirmed through implementation-time interviews with the maintainer (43–49, 52–53, 56–57), others made by the implementer during a phase or hardened during post-implementation review (50–51, 54–55, 58). They refine the higher-level decisions above with concrete, hard-to-reverse choices and are equally binding for future sessions.
+These decisions were settled while building the phased roadmap: some confirmed through implementation-time interviews with the maintainer (43–49, 52–53, 56–57, 59–61), others made by the implementer during a phase or hardened during post-implementation review (50–51, 54–55, 58, 62). They refine the higher-level decisions above with concrete, hard-to-reverse choices and are equally binding for future sessions.
 
 ### 43. Default workspace for new projects
 
@@ -476,7 +476,7 @@ These decisions were settled while building the phased roadmap: some confirmed t
 
 **Question**: How are task description documents exposed over REST and stored, given the server is not the CRDT merge authority (#4/#5)?
 
-**Decision**: Dedicated endpoints `GET /tasks/{id}/description` (lazily creates or loads the document, returns `{ text, version, updated_at }`) and `PUT /tasks/{id}/description { text }` (appends an update, reprojects, returns the new state). Storage (migration `000007`): `collab_documents` (one row per `task_id`, holding the latest `text_projection`, a `snapshot` blob, `snapshot_version`, and the monotonic `update_seq`) and append-only `collab_document_updates` (`document_id`, `seq`, `kind`, `payload bytea`, `actor_id`, unique `(document_id, seq)`). The document is created lazily on first access, seeding `text_projection`/`snapshot` from the existing scalar `tasks.description` (#28). Every write appends an update row, sets `tasks.description` to the new projection, and bumps `tasks.updated_at` (#7). Permissions are inherited from the task/project policy (#29): read = project access, write = task owner or assignee.
+**Decision**: Dedicated endpoints `GET /tasks/{id}/description` (lazily creates or loads the document, returns `{ text, version, updated_at }`) and `PUT /tasks/{id}/description { text }` (appends an update, reprojects, returns the new state). Storage (migrations `000007` and `000008`): `collab_documents` (one row per `task_id`, holding the latest `text_projection`, a typed `snapshot` blob, `snapshot_kind`, `snapshot_version`, and the monotonic `update_seq`) and append-only `collab_document_updates` (`document_id`, `seq`, `kind`, `payload bytea`, `actor_id`, unique `(document_id, seq)`). The document is created lazily on first access, seeding `text_projection`/`snapshot` from the existing scalar `tasks.description` (#28). Every write appends an update row, sets `tasks.description` to the new projection, and bumps `tasks.updated_at` (#7). Permissions are inherited from the task/project policy (#29): read = project access, write = task owner or assignee.
 
 **Reasoning**: A dedicated resource mirrors the move endpoint (#52), gives Phase 18's WebSocket sync the same durable model, and keeps `tasks.description` as a read projection without overloading the task resource. (Phase 17.)
 
@@ -492,13 +492,45 @@ These decisions were settled while building the phased roadmap: some confirmed t
 
 **Question**: What is in `collab_document_updates.payload`, and does the server interpret it?
 
-**Decision**: The server never merges CRDT state (decision #4's reasoning: it is a persistence coordinator, not a text-merge authority). `payload` is an opaque `bytea` plus a `kind` discriminator. Phase 17's REST path writes `kind='text'` updates whose payload is the full new Markdown and whose projection/snapshot is that text. Phase 18 adds `kind='yjs'` binary updates over WebSocket without a schema migration; the writer always supplies the text projection. Phase 17 implements the count-based part of #23: snapshot every 100 updates and retain a 1000-update safety tail. The time/age-based snapshot and retention triggers remain a future async-worker refinement.
+**Decision**: The server never merges CRDT state (decision #4's reasoning: it is a persistence coordinator, not a text-merge authority). `payload` is an opaque `bytea` plus a `kind` discriminator. Phase 17's REST path writes `kind='text'` updates whose payload/snapshot is the full Markdown. Phase 18 WebSocket writes use `kind='yjs'` for the incremental update and also send a full Yjs state snapshot with `snapshot_kind='yjs'`; migration `000008` records the snapshot kind explicitly. The writer always supplies the latest text projection. The server stores the writer's typed snapshot as the reconnect baseline and retains the append-only update tail for replay/diagnostics. Phase 17 implemented the count-based part of #23; Phase 18 hardens it by ensuring every WebSocket write leaves a causally valid Yjs snapshot. The time/age-based snapshot and retention triggers remain a future async-worker refinement.
 
 **Reasoning**: Keeping updates opaque honors #4/#5, avoids committing an immature Go Yjs decoder before Phase 18 needs it, and makes the durable model and policies testable now with simple text updates. (Phase 17.)
 
+### 59. Frontend collaborative editor stack
+
+**Question**: What CRDT and editor library does the Phase 18 collaborative Markdown editor use, given plain-Markdown (#3) and Yjs-style CRDT (#4)?
+
+**Decision**: The frontend uses **Yjs** (`yjs`) bound to **CodeMirror 6** via `y-codemirror.next`, with a custom WebSocket provider (not `y-websocket`) that speaks the existing collab envelope. The editor is plain-text/Markdown (no rich-text schema). Remote cursors/selections render through `y-codemirror.next`'s native decorations driven by Yjs awareness. The server remains an opaque persistence coordinator (#58) — it never loads a Yjs runtime; the client supplies the incremental binary Yjs update, a full Yjs state snapshot, and the resulting full Markdown text projection on every durable write.
+
+**Reasoning**: A maintained Y.Text↔editor binding removes the highest-risk custom code (cursor/IME/selection mapping) and gives remote-caret rendering for free, while staying within the plain-Markdown decision. A custom provider (vs `y-websocket`) keeps one socket and the versioned envelope (#32, #60) instead of adopting y-websocket's parallel protocol. (Phase 18.)
+
+### 60. Document sync multiplexed on the existing socket
+
+**Question**: Does the editor open its own WebSocket per document, or reuse the board socket?
+
+**Decision**: Document traffic uses the same versioned WebSocket envelope and same `/ws` gateway as board events. The envelope (#32) gains `doc.subscribe` / `doc.unsubscribe` / `doc.update` inbound and `doc.subscribed` / `doc.unsubscribed` / `doc.ack` / `doc.update` / `doc.presence` outbound message types, each keyed by `task_id` and independent of project `subscribe`. The backend protocol supports multiplexing board and document subscriptions on one connection. The current frontend implementation still instantiates the board realtime client and document editor client separately; extracting a shared browser transport remains the follow-up needed to satisfy the strict "one socket per tab" version of this decision.
+
+**Reasoning**: One connection reuses the established auth, backpressure, reconnect, and envelope machinery instead of duplicating it per document, and matches the tab/session connection-identity decision (#30). (Phase 18.)
+
+### 61. Gateway publishes document updates directly to Redis
+
+**Question**: How does a persisted document update fan out across gateway instances, given board events are relay-only (#48)?
+
+**Decision**: After persisting a durable document update (`collabdoc.Append`, synchronous, before ack — #24), the **collab gateway publishes the update directly to a Redis document channel** (`doc.<task_uuid>`) and subscribes to that channel for cross-gateway fanout. This narrowly extends #48: the gateway is a publisher **for document traffic only**; board/domain events still flow exclusively outbox→worker→Redis and the gateway remains a consumer for those. Ephemeral presence/cursor/typing (#14) is also published by the gateway to a Redis presence channel and never touches the outbox or Postgres.
+
+**Reasoning**: Document updates are not outbox domain events; routing them through the worker relay would inject relay latency into the synchronous ACK path (#24/#31) and overload the transactional outbox with high-frequency CRDT traffic. A dedicated gateway→Redis publish for document/ephemeral channels keeps the ACK path low-latency while preserving #48 for the durable domain-event backbone. (Phase 18.)
+
+### 62. Document broadcast is incremental-only; authorize before fanout (post-review)
+
+**Question**: After the Phase 18 refactor added per-write Yjs snapshots, how do live updates fan out without losing concurrent edits, and how is the fanout kept private?
+
+**Decision**: (a) **Live `doc.update` broadcast is strictly incremental.** `Append` durably persists the writer's full Yjs snapshot (`snapshot_kind='yjs'`, migration `000008` records the kind; `snapshot_version` tracks `update_seq`), but the gateway rebroadcasts **only the incremental update** — never the snapshot. The canonical Yjs baseline is delivered to a (re)joining client **only** via `doc.subscribed` (hydrate/resync). The client applies only the incremental on a live `doc.update` (Yjs buffers updates whose causal deps are not yet present); a legacy text baseline is promoted to the canonical Yjs state only at `doc.subscribed`. Re-applying a peer's full snapshot on the live path (a destructive reset) is forbidden because it erases concurrent local edits. (b) **`doc.subscribe` authorizes before joining the fanout.** `collabdoc.Authorize` is a lightweight project-visibility check (#29) with no lazy-create or row lock; the gateway calls it before `docHub.subscribe`, so an unauthorized connection is never attached to the task's Redis channel. Subscribe still precedes `Load` so no update committed during `Load` is missed; an update that also appears in `Load`'s replay is safe because Yjs application is idempotent. (c) The count-based `shouldSnapshot`/`compactionCutoff` policy (#23) now governs only the legacy REST/text path that omits a snapshot; the WebSocket path supplies a causal snapshot every write.
+
+**Reasoning**: Rebroadcasting a full CRDT snapshot on every keystroke both amplified bandwidth and, when applied as a reset, destroyed concurrent edits — violating the "multiple clients edit concurrently" criterion and decision #4. Incremental-only live fanout with snapshot-only-at-hydrate is the standard sync-on-join CRDT model and converges correctly. Authorizing before joining closes a brief window where an authenticated-but-unauthorized connection could receive in-flight document updates. (Phase 18, post-implementation review.)
+
 ## Distributed Collaboration Scope
 
-### Implemented Through Phase 17
+### Implemented Through Phase 18
 
 The codebase currently includes:
 
@@ -517,17 +549,16 @@ The codebase currently includes:
 - LexoRank-style server-owned task ordering per project/status column with column rebalance
 - drag/drop (`@dnd-kit`) status/reorder sync via the `POST /tasks/{id}/move` REST commit plus a `task.moved` realtime broadcast
 - collaborative task-description document model (`collab_documents` + append-only `collab_document_updates`), lazily created from the scalar description, with count-based snapshot/compaction and `tasks.description` as the projection; dedicated `GET`/`PUT /tasks/{id}/description` endpoints and `PATCH` no longer accepting or rewriting `description`
+- collaborative Markdown editor (Yjs + CodeMirror 6) over the collab WebSocket endpoint: per-task `doc.subscribe`/`doc.unsubscribe`/`doc.update`/`doc.presence`, typed Yjs snapshots for causal reconnect, persist-before-broadcast with per-message `doc.ack` carrying the durable `update_seq`, gateway-published `doc.<task>`/`presence.<task>` Redis channels, Redis-TTL presence with disconnect tombstones and remote carets, reconnect replay with snapshot fallback, and JWT-expiry socket close. Backend envelope multiplexing is implemented; frontend shared-socket extraction remains a follow-up.
 - local Docker Compose support for Postgres, Redis, API, collab, worker, frontend, Prometheus, and Grafana
 
 ### Remaining V1 Target Scope
 
 The remaining distributed-collaboration roadmap includes:
 
-- the collaborative Markdown editor UI with WebSocket sync, ACKs, presence, cursors, and reconnect (Phase 18)
-- task-scoped flat comments with realtime broadcasts
-- Redis-backed presence, cursor, and typing state
-- in-app notifications from async outbox processing
-- Redis-backed rate limiting for REST and WebSocket paths
+- task-scoped flat comments with realtime broadcasts (Phase 19)
+- in-app notifications from async outbox processing (Phase 20)
+- Redis-backed rate limiting for REST and WebSocket paths (Phase 21)
 
 V1 excludes:
 

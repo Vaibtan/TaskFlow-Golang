@@ -588,6 +588,7 @@ export function ProjectDetailPage() {
           token={token}
           projectOwnerId={projectQuery.data.owner_id}
           currentUserId={user.id}
+          currentUserName={user.name}
           openMode={modalState.mode}
           task={modalState.task}
           onClose={() => setModalState(null)}

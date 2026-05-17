@@ -16,6 +16,7 @@ import (
 
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/auth"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/collab"
+	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/collabdoc"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/config"
 	platformdb "github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/db"
 	"github.com/Vaibtan/TaskFlow-Golang/backend/internal/platform/logger"
@@ -53,7 +54,18 @@ func main() {
 
 	authService := auth.NewService(dbPool, cfg.JWTSecret, time.Duration(cfg.JWTTTLHours)*time.Hour, nil)
 	authorizer := collab.NewDBAuthorizer(dbPool)
-	gateway := collab.NewServer(authService, authorizer, bus, collab.WithLogger(log))
+	documents := collabdoc.NewService(dbPool)
+	presence, err := collab.NewRedisPresence(cfg.RedisURL)
+	if err != nil {
+		log.Error("collab: connect redis presence failed", slog.Any("error", err))
+		os.Exit(1)
+	}
+	defer presence.Close()
+	gateway := collab.NewServer(authService, authorizer, bus,
+		collab.WithLogger(log),
+		collab.WithDocuments(documents),
+		collab.WithPresence(presence),
+	)
 
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(

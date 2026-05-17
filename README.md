@@ -18,7 +18,7 @@ TaskFlow is a full-stack task management system built for the take-home assignme
 - **Auth module**: registration, login, bcrypt hashing, JWT issuance, bearer auth middleware
 - **Projects module**: create, list, detail, update, delete, stats, and insights APIs
 - **Tasks module**: create, update, delete, filters, assignee validation, authorization, task event recording, and server-owned ranked board movement
-- **Collab documents module**: lazy task-description document creation, append-only document update log, snapshot/projection storage, and `tasks.description` projection updates
+- **Collab documents module**: lazy task-description document creation, append-only document update log, typed snapshot/projection storage, and `tasks.description` projection updates
 - **Users module**: authenticated assignee search by name or email
 - **Workspaces module**: personal workspaces, workspace membership, role-gated member management, and pending invites
 - **Events module**: durable per-project event stream and transactional outbox written in the same transaction as domain changes
@@ -131,16 +131,16 @@ flowchart LR
 - Owner or task creator can delete tasks.
 - The frontend is board-first because task status is the most important state transition in this product. Filters, optimistic status updates, and visible loading/error/empty states are treated as core UX, not polish.
 - The backend records task lifecycle events and completion timestamps so throughput, recent activity, workload, and cycle-time reporting are based on durable domain data rather than guessed from `updated_at`.
-- Realtime board updates are implemented through a separate WebSocket collaboration gateway, Redis pub/sub, and an outbox relay worker. The durable task-description document model is implemented; the live collaborative Markdown editor, presence, cursors, and document WebSocket sync are the next major feature.
+- Realtime board updates are implemented through a separate WebSocket collaboration gateway, Redis pub/sub, and an outbox relay worker. The durable task-description document model and the live collaborative Markdown editor (Yjs + CodeMirror 6) with per-message ACKs, presence/cursors, reconnect, and snapshot fallback are implemented. Task comments and an activity feed are the next major feature.
 
 ## 3. Planned Distributed Direction
 
 TaskFlow is now moving beyond the assignment baseline toward a scalable collaborative task platform. Workspaces, durable project events, transactional outbox, Redis fanout, the collaboration gateway, the worker relay, live board updates, and server-owned board ranking are implemented locally. The remaining distributed items should continue to be implemented Docker-first before any production deployment.
 
-- Use WebSocket-only realtime for v1 collaboration. WebSocket already handles project subscriptions and live board event fanout; Phase 18 extends it to presence, cursor state, typing state, collaborative document updates, acknowledgements, reconnect/catch-up, backpressure, and protocol errors for document editing.
+- Use WebSocket-only realtime for v1 collaboration. WebSocket handles project subscriptions and live board event fanout, and (Phase 18, implemented) per-task collaborative document sync: presence, cursor/typing state, incremental Yjs updates, per-message acknowledgements, reconnect/catch-up with snapshot fallback, backpressure, and protocol errors. Live document fanout is incremental-only; the canonical Yjs snapshot is delivered on (re)subscribe.
 - Keep task metadata writes REST-only in v1. The API commits task changes transactionally, and the realtime gateway broadcasts the committed results through the outbox/Redis path.
 - Continue using server-owned rank values for board ordering; board ordering is not CRDT state.
-- The durable task-description document model is in place: PostgreSQL stores document snapshots plus append-only update logs, and `tasks.description` remains a denormalized latest-text projection.
+- The durable task-description document model is in place: PostgreSQL stores typed document snapshots (`text` for REST writes, `yjs` for collaborative editor writes) plus append-only update logs, and `tasks.description` remains a denormalized latest-text projection.
 - Route all task description writes through the document path. REST `PATCH /tasks/:id` rejects `description` and does not rewrite the description projection during unrelated metadata/status edits.
 - Add flat task comments with realtime broadcasts, an async notification worker, search/indexing pipeline, attachment service, workspace analytics rollups, and shard-ready tenancy boundaries.
 - Add Redis-backed rate limiting: token bucket for general authenticated API traffic, GCRA for auth and expensive endpoints, and separate policies for WebSocket connections, subscriptions, durable document updates, and ephemeral messages.
@@ -672,7 +672,7 @@ Example description document update:
 }
 ```
 
-`GET /tasks/:id/description` lazily creates the document from the scalar task description if needed. `PUT /tasks/:id/description` appends a document update, advances the document version, updates the text projection, and bumps the task's `updated_at`.
+`GET /tasks/:id/description` lazily creates the document from the scalar task description if needed. `PUT /tasks/:id/description` appends a text document update, advances the document version, updates the text projection, and bumps the task's `updated_at`. Collaborative WebSocket writes persist an incremental Yjs update plus a full typed Yjs snapshot so reconnecting clients have a causally valid baseline.
 
 Example update task request:
 
@@ -780,7 +780,6 @@ The assignment baseline is implemented. The next work is tracked as checklist ph
 
 Near-term roadmap:
 
-- Collaborative Markdown editor UI over the existing description document model, including Yjs-style updates, ACKs, presence, cursors, typing state, reconnect, and snapshot fallback
 - Realtime comments and project activity feed from durable project events
 - Notifications generated asynchronously from committed outbox events
 - Search/indexing, attachments, and workspace analytics rollups
@@ -816,17 +815,22 @@ docker compose up -d db
 cd backend
 ```
 
+Integration packages share one Postgres database and isolate with
+`truncate ... cascade`, so they must run **serially across packages**
+(`-p 1`); running packages in parallel lets one package's truncate wipe
+another's in-flight fixtures.
+
 PowerShell:
 
 ```powershell
 $env:TASKFLOW_TEST_DATABASE_URL = "postgres://taskflow:taskflow@127.0.0.1:5432/taskflow?sslmode=disable"
-go test -tags integration ./...
+go test -tags integration -p 1 ./...
 ```
 
 Bash:
 
 ```bash
-TASKFLOW_TEST_DATABASE_URL=postgres://taskflow:taskflow@127.0.0.1:5432/taskflow?sslmode=disable go test -tags integration ./...
+TASKFLOW_TEST_DATABASE_URL=postgres://taskflow:taskflow@127.0.0.1:5432/taskflow?sslmode=disable go test -tags integration -p 1 ./...
 ```
 
 Optional full local verification order:
@@ -834,7 +838,7 @@ Optional full local verification order:
 ```bash
 docker compose up --build -d
 cd backend && go test ./...
-cd backend && TASKFLOW_TEST_DATABASE_URL=postgres://taskflow:taskflow@127.0.0.1:5432/taskflow?sslmode=disable go test -tags integration ./...
+cd backend && TASKFLOW_TEST_DATABASE_URL=postgres://taskflow:taskflow@127.0.0.1:5432/taskflow?sslmode=disable go test -tags integration -p 1 ./...
 cd frontend && npm test
 cd frontend && npm run build
 cd frontend && npm run lint

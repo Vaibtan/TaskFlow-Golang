@@ -36,8 +36,11 @@ type Server struct {
 	tokens    TokenParser
 	authz     Authorizer
 	bus       redisbus.Bus
+	docs      DocumentStore
+	presence  PresenceStore
 	log       *slog.Logger
 	hub       *hub
+	docHub    *docHub
 	sendQueue int
 }
 
@@ -71,6 +74,7 @@ func NewServer(tokens TokenParser, authz Authorizer, bus redisbus.Bus, opts ...S
 		opt(s)
 	}
 	s.hub = newHub(bus, s.log)
+	s.docHub = newDocHub(bus, s.log)
 	return s
 }
 
@@ -112,8 +116,22 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 	conn := newConn(wsConn, s.sendQueue)
 	go conn.writeLoop(ctx)
 
+	// Close the socket at JWT expiry (#33): no in-band token refresh;
+	// the client reconnects with a fresh token and replays/catches up.
+	if !identity.ExpiresAt.IsZero() {
+		timer := time.AfterFunc(time.Until(identity.ExpiresAt), func() {
+			s.reply(conn, ErrorOutbound(CodeUnauthenticated, "token expired"))
+			cancel()
+		})
+		defer timer.Stop()
+	}
+
 	defer s.hub.removeAll(conn)
+	defer s.docHub.removeAll(conn)
 	defer wsConn.CloseNow()
+	// Declared last so it runs first (LIFO): clear presence while the
+	// connection's doc subscriptions are still tracked.
+	defer s.clearPresence(conn)
 
 	s.readLoop(ctx, conn, identity)
 }
@@ -145,6 +163,15 @@ func (s *Server) readLoop(ctx context.Context, conn *conn, identity auth.Identit
 		case TypeUnsubscribe:
 			s.hub.unsubscribe(msg.ProjectID, conn)
 			s.reply(conn, ackOutbound(TypeUnsubscribed, msg.ProjectID))
+		case TypeDocSubscribe:
+			s.handleDocSubscribe(ctx, conn, identity, msg)
+		case TypeDocUnsubscribe:
+			s.docHub.unsubscribe(msg.TaskID, conn)
+			s.reply(conn, docUnsubscribedOutbound(msg.TaskID))
+		case TypeDocUpdate:
+			s.handleDocUpdate(ctx, conn, identity, msg)
+		case TypeDocPresence:
+			s.handleDocPresence(ctx, conn, msg)
 		}
 	}
 }

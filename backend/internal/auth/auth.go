@@ -41,6 +41,10 @@ type AuthResult struct {
 type Identity struct {
 	UserID uuid.UUID
 	Email  string
+	// ExpiresAt is the token's expiry. Long-lived consumers (the collab
+	// WebSocket gateway, #33) use it to close the connection at expiry;
+	// the zero value means "no expiry enforcement".
+	ExpiresAt time.Time
 }
 
 type registerRequest struct {
@@ -206,7 +210,12 @@ func (s *Service) ParseToken(rawToken string) (Identity, error) {
 	}
 
 	email, _ := claims["email"].(string)
-	return Identity{UserID: userID, Email: email}, nil
+
+	var expiresAt time.Time
+	if exp, ok := claims["exp"].(float64); ok {
+		expiresAt = time.Unix(int64(exp), 0)
+	}
+	return Identity{UserID: userID, Email: email, ExpiresAt: expiresAt}, nil
 }
 
 func IdentityFromContext(ctx context.Context) (Identity, bool) {

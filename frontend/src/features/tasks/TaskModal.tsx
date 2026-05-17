@@ -4,11 +4,13 @@ import { type FormEvent, useState } from 'react'
 import { Modal } from '../../components/Modal'
 import { api } from '../../lib/api'
 import type { Task } from '../../lib/types'
+import { CollaborativeDescriptionEditor } from './CollaborativeDescriptionEditor'
 
 type TaskModalProps = {
   token: string
   projectOwnerId: string
   currentUserId: string
+  currentUserName: string
   openMode: 'create' | 'edit'
   task?: Task
   onClose: () => void
@@ -27,13 +29,14 @@ export function TaskModal({
   token,
   projectOwnerId,
   currentUserId,
+  currentUserName,
   openMode,
   task,
   onClose,
   onSubmit,
 }: TaskModalProps) {
   const [title, setTitle] = useState(task?.title ?? '')
-  const [descriptionDraft, setDescriptionDraft] = useState<string | null>(null)
+  const [description, setDescription] = useState(task?.description ?? '')
   const [priority, setPriority] = useState<'low' | 'medium' | 'high'>(task?.priority ?? 'medium')
   const [status, setStatus] = useState<'todo' | 'in_progress' | 'done'>(task?.status ?? 'todo')
   const [dueDate, setDueDate] = useState(task?.due_date ?? '')
@@ -44,40 +47,31 @@ export function TaskModal({
 
   const isOwner = projectOwnerId === currentUserId
 
-  const descriptionQuery = useQuery({
-    queryKey: ['task-description', task?.id],
-    queryFn: () => api.getDescription(token, task!.id),
-    enabled: openMode === 'edit' && Boolean(task?.id),
-  })
-
   const userSearch = useQuery({
     queryKey: ['user-search', assigneeQuery],
     queryFn: () => api.searchUsers(token, assigneeQuery),
     enabled: assigneeQuery.trim().length >= 2,
   })
 
-  const descriptionBase = descriptionQuery.data?.text ?? task?.description ?? ''
-  const description = descriptionDraft ?? descriptionBase
-  const isLoadingDescription = openMode === 'edit' && descriptionQuery.isLoading
   const submitLabel = isSubmitting
     ? 'Saving...'
-    : isLoadingDescription
-      ? 'Loading...'
-      : openMode === 'create'
-        ? 'Create task'
-        : 'Save changes'
+    : openMode === 'create'
+      ? 'Create task'
+      : 'Save changes'
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (isLoadingDescription) return
 
     setServerError(null)
     setIsSubmitting(true)
     try {
       await onSubmit({
         title,
-        description,
-        descriptionChanged: description !== descriptionBase,
+        // In edit mode the description is a live collaborative document
+        // persisted over the WebSocket (decision #57): never re-sent
+        // through PATCH/PUT here. Create still sends the scalar seed.
+        description: openMode === 'create' ? description : '',
+        descriptionChanged: openMode === 'create',
         priority,
         status,
         due_date: dueDate || undefined,
@@ -100,24 +94,18 @@ export function TaskModal({
           <span className="mb-2 block text-sm font-medium text-[var(--text-strong)]">Title</span>
           <input className="input" value={title} onChange={(event) => setTitle(event.target.value)} />
         </label>
-        <label className="block">
+        <div className="block">
           <span className="mb-2 block text-sm font-medium text-[var(--text-strong)]">Description</span>
-          <textarea
-            className="input min-h-28 resize-none"
-            value={description}
-            onChange={(event) => {
-              setDescriptionDraft(event.target.value)
-            }}
-          />
-        </label>
-        {isLoadingDescription ? (
-          <div className="text-sm text-[var(--text-muted)]">Loading latest description...</div>
-        ) : null}
-        {openMode === 'edit' && descriptionQuery.isError ? (
-          <div className="rounded-2xl border border-amber-300/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
-            Could not load the latest description. Saving will use the current card text.
-          </div>
-        ) : null}
+          {openMode === 'edit' && task ? (
+            <CollaborativeDescriptionEditor token={token} taskId={task.id} userName={currentUserName} />
+          ) : (
+            <textarea
+              className="input min-h-28 resize-none"
+              value={description}
+              onChange={(event) => setDescription(event.target.value)}
+            />
+          )}
+        </div>
 
         <div className="grid gap-4 sm:grid-cols-2">
           <label className="block">
@@ -214,7 +202,7 @@ export function TaskModal({
           <button type="button" className="button-secondary" onClick={onClose}>
             Cancel
           </button>
-          <button type="submit" className="button-primary" disabled={isSubmitting || isLoadingDescription}>
+          <button type="submit" className="button-primary" disabled={isSubmitting}>
             {submitLabel}
           </button>
         </div>

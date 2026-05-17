@@ -28,20 +28,24 @@ type wsConn interface {
 // socket. enqueue is non-blocking so a slow client never blocks fanout.
 type conn struct {
 	ws   wsConn
+	id   string
 	send chan []byte
 
 	mu        sync.Mutex
 	subs      map[string]struct{}
+	docSubs   map[string]struct{}
 	closeOnce sync.Once
 	done      chan struct{}
 }
 
 func newConn(ws wsConn, queue int) *conn {
 	return &conn{
-		ws:   ws,
-		send: make(chan []byte, queue),
-		subs: make(map[string]struct{}),
-		done: make(chan struct{}),
+		ws:      ws,
+		id:      uuid.NewString(),
+		send:    make(chan []byte, queue),
+		subs:    make(map[string]struct{}),
+		docSubs: make(map[string]struct{}),
+		done:    make(chan struct{}),
 	}
 }
 
@@ -100,6 +104,35 @@ func (c *conn) trackedProjects() []string {
 	defer c.mu.Unlock()
 	ids := make([]string, 0, len(c.subs))
 	for id := range c.subs {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func (c *conn) trackDoc(taskID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.docSubs[taskID] = struct{}{}
+}
+
+func (c *conn) untrackDoc(taskID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.docSubs, taskID)
+}
+
+func (c *conn) isTrackingDoc(taskID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.docSubs[taskID]
+	return ok
+}
+
+func (c *conn) trackedDocs() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ids := make([]string, 0, len(c.docSubs))
+	for id := range c.docSubs {
 		ids = append(ids, id)
 	}
 	return ids
